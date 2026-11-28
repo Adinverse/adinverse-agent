@@ -10,6 +10,7 @@ Metrics rows are NOT written (the bench calls agent.run, not the CLI), so the re
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -42,20 +43,27 @@ def _read(repo: str, rel: str) -> str:
         return ""
 
 
+def _same_as_fixture(task_name: str, repo: str, rel: str, transform=lambda t: t) -> bool:
+    """The test file must still be the fixture's (after an allowed rename): the model may not weaken it."""
+    return _read(repo, rel) == transform((FIXTURES / task_name / rel).read_text())
+
+
 def _verify_go(repo: str) -> bool:
-    return True  # the check (go test) is the whole spec
+    return _same_as_fixture("go-cart", repo, "cart_test.go")
 
 
 def _verify_ts(repo: str) -> bool:
-    en = _read(repo, "locales/en.json")
-    return "Your cart is empty" in en and "Your cart is empty" not in _read(repo, "src/banner.js")
+    en, banner = _read(repo, "locales/en.json"), _read(repo, "src/banner.js")
+    return ("Your cart is empty" in en and "Your cart is empty" not in banner
+            and re.search(r"""\bt\(\s*["']emptyCart["']""", banner) is not None
+            and _same_as_fixture("ts-i18n", repo, "banner.test.js"))
 
 
 def _verify_py(repo: str) -> bool:
-    files = [p for p in Path(repo).rglob("*.py") if ".git" not in p.parts]
-    text = {p.name: p.read_text() for p in files}
-    return (not any("calc_tax" in t for t in text.values())
-            and sum("compute_tax" in t for t in text.values()) >= 3)
+    if any("calc_tax" in p.read_text() for p in Path(repo).rglob("*.py") if ".git" not in p.parts):
+        return False
+    return (all("compute_tax" in _read(repo, f) for f in ("shop/tax.py", "shop/invoice.py", "shop/report.py"))
+            and _same_as_fixture("py-rename", repo, "test_shop.py", lambda t: t.replace("calc_tax", "compute_tax")))
 
 
 TASKS = [
@@ -92,10 +100,18 @@ def verify(task: Task, repo: str) -> bool:
 
 
 def run_one(task: Task, rep: int, tmp: str) -> dict:
+    t0 = time.monotonic()
+    try:
+        return _run_one(task, rep, tmp, t0)
+    except Exception as e:  # noqa: BLE001 — one broken run must not hide the other rows
+        return {"task": task.name, "rep": rep, "passed": False, "outcome": f"error: {type(e).__name__}: {e}"[:200],
+                "steps": 0, "checks": 0, "tokens": 0, "seconds": round(time.monotonic() - t0, 1)}
+
+
+def _run_one(task: Task, rep: int, tmp: str, t0: float) -> dict:
     repo = prepare(task, tmp)
     cfg = agent.RunConfig(goal=task.goal, check=task.check, repo=repo, steps=30, timeout_s=1200, keep=True,
                           label="bench", kind="bench")
-    t0 = time.monotonic()
     try:
         res = agent.run(cfg)
     except ServerDown as e:
