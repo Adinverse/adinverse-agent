@@ -309,10 +309,18 @@ class TestOther(CliCase):
             self.assertIn(name, r.stdout)
 
     def test_stubs_exit_4(self):
-        for name in ("install-instructions", "bench"):
+        for name in ("bench",):
             r = self.adin(name)
             self.assertEqual(r.returncode, 4)
             self.assertIn("not yet implemented", r.stderr)
+
+    def test_install_instructions_writes_skill(self):
+        cfg = Path(self.tmp.name) / "cfgdir"
+        r = self.adin("install-instructions", env={**self.env, "HOME": str(Path(self.tmp.name) / "h"),
+                                                   "CLAUDE_CONFIG_DIR": str(cfg)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((cfg / "skills" / "adin" / "SKILL.md").exists())
+        self.assertIn("SKILL.md", r.stdout)
 
     def test_stats_prints(self):
         m = metrics.Meter()
