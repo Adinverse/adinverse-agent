@@ -1,0 +1,205 @@
+"""CLI tests: subprocesses with LE_HOME in a temp dir, LE_AUTOSTART=0 and a scripted fake model."""
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from local_executor import cli, metrics
+
+ROOT = Path(__file__).resolve().parent.parent
+ADIN = str(ROOT / "adin")
+BROKEN = "def total(a, b):\n    return a - b\n"
+CHECK_CMD = "python3 -c 'import calc,sys; sys.exit(0 if calc.total(2,3)==5 else 1)'"
+EDIT = {"action": "edit", "args": {"path": "calc.py", "old_str": "return a - b", "new_str": "return a + b"}, "note": "fix"}
+CHECK = {"action": "check", "args": {}, "note": "run"}
+DONE = {"action": "done", "args": {"summary": "fixed total"}, "note": "ok"}
+READ = {"action": "read", "args": {"path": "calc.py", "start": 1, "end": 20}, "note": "look"}
+
+
+class CliCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        t = Path(self.tmp.name)
+        self.home, self.repo, self.plain = t / "home", t / "repo", t / "plain"
+        for d in (self.home, self.repo, self.plain):
+            d.mkdir()
+        (self.repo / "calc.py").write_text(BROKEN)
+        g = ["git", "-C", str(self.repo)]
+        subprocess.run(g + ["init", "-q"], check=True)
+        subprocess.run(g + ["add", "."], check=True)
+        subprocess.run(g + ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"], check=True)
+        self.env = {**os.environ, "LE_HOME": str(self.home), "LE_AUTOSTART": "0"}
+        self.env.pop("LOCAL_EXECUTOR_METRICS", None)
+        self.env.pop("LE_FAKE_SCRIPT", None)
+
+    def script(self, entries, **extra):
+        f = Path(self.tmp.name) / "script.json"
+        f.write_text(json.dumps(entries))
+        return {**self.env, "LE_FAKE_SCRIPT": str(f), **extra}
+
+    def adin(self, *args, env=None, cwd=None, timeout=60):
+        return subprocess.run([sys.executable, ADIN, *args], capture_output=True, text=True, env=env or self.env,
+                              cwd=cwd or self.repo, timeout=timeout)
+
+    def run_green(self, *extra):
+        return self.adin("run", "fix total", "--check", CHECK_CMD, *extra, env=self.script([EDIT, CHECK, DONE]))
+
+
+class TestRun(CliCase):
+    def test_not_a_git_repo_exits_4(self):
+        r = self.adin("run", "x", "--check", "true", cwd=self.plain)
+        self.assertEqual(r.returncode, 4)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_missing_check_exits_4(self):
+        r = self.adin("run", "fix total")
+        self.assertEqual(r.returncode, 4)
+        self.assertIn("--check", r.stderr)
+
+    def test_progress_on_stderr_report_on_stdout(self):
+        r = self.run_green()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith("⏺ adin: GREEN"), r.stdout)
+        self.assertNotIn("step 1:", r.stdout)
+        self.assertIn("step 1:", r.stderr)
+        self.assertEqual((self.repo / "calc.py").read_text(), BROKEN.replace("-", "+"))
+
+    def test_json_flag(self):
+        r = self.run_green("--json")
+        data = json.loads(r.stdout)
+        self.assertEqual(data["outcome"], "green")
+
+    def test_server_down_no_autostart_exits_2(self):
+        env = {**self.env, "LE_URL": "http://127.0.0.1:9/v1/chat/completions"}
+        r = self.adin("run", "x", "--check", CHECK_CMD, env=env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("do the task yourself", r.stdout)
+        self.assertEqual((self.repo / "calc.py").read_text(), BROKEN)
+
+    def test_busy_exits_5(self):
+        holder = subprocess.Popen(
+            [sys.executable, "-c", "import sys,time\nfrom local_executor import server\n"
+             "with server.gpu_lock(5):\n print('held', flush=True); time.sleep(20)"],
+            stdout=subprocess.PIPE, text=True, env=self.env, cwd=ROOT)
+        self.addCleanup(lambda: (holder.kill(), holder.wait(), holder.stdout.close()))
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        r = self.adin("run", "x", "--check", CHECK_CMD, "--wait", "1s", env=self.script([EDIT]))
+        self.assertEqual(r.returncode, 5, r.stderr)
+
+    def test_metrics_row_written(self):
+        self.run_green("--label", "t1")
+        rows = metrics.load(str(self.home / "metrics.jsonl"))
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["tool"], "run")
+        self.assertEqual(row["label"], "t1")
+        self.assertEqual(row["outcome"], "green")
+        self.assertGreaterEqual(row["steps"], 3)
+        self.assertEqual(row["checks"], 1)
+        self.assertEqual(row["repo"], str(self.repo))
+        self.assertRegex(row["run_id"], r"^\d{8}-\d{6}-[0-9a-f]{4}$")
+        self.assertTrue((self.home / "runs" / row["run_id"] / "run.json").is_file())
+
+    def test_brief_from_file_and_bad_brief(self):
+        b = Path(self.tmp.name) / "brief.txt"
+        b.write_text("some context")
+        self.assertEqual(self.run_green("--brief", f"@{b}").returncode, 0)
+        r = self.adin("run", "x", "--check", "true", "--brief", "@/nonexistent/f")
+        self.assertEqual(r.returncode, 4)
+
+    def test_sigterm_restores(self):
+        env = self.script([EDIT, {"action": "read", "args": {"path": "calc.py"}, "note": "z", "_sleep": 30}])
+        p = subprocess.Popen([sys.executable, ADIN, "run", "fix", "--check", CHECK_CMD], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=env, cwd=self.repo)
+        deadline = time.time() + 30
+        while time.time() < deadline and (self.repo / "calc.py").read_text() == BROKEN:
+            time.sleep(0.05)
+        self.assertNotEqual((self.repo / "calc.py").read_text(), BROKEN, "edit never happened")
+        time.sleep(0.3)
+        p.send_signal(signal.SIGTERM)
+        out, err = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 130, err)
+        self.assertEqual((self.repo / "calc.py").read_text(), BROKEN)
+        self.assertIn("interrupted", out.lower())
+        self.assertNotIn("Traceback", err)
+
+
+class TestResume(CliCase):
+    def ask_run(self):
+        r = self.adin("run", "fix total", "--check", CHECK_CMD, env=self.script([READ, {"action": "ask", "args": {
+            "question": "which operator?"}, "note": "q"}]))
+        self.assertEqual(r.returncode, 3, r.stderr + r.stdout)
+        return next(w for w in r.stdout.split() if w.count("-") == 2 and w[:8].isdigit())
+
+    def test_resume_gets_fresh_id(self):
+        old = self.ask_run()
+        r = self.adin("run", "--resume", old, "--answer", "plus", "--check", CHECK_CMD,
+                      env=self.script([EDIT, CHECK, DONE]))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        ids = sorted(p.name for p in (self.home / "runs").iterdir())
+        self.assertEqual(len(ids), 2)
+        saved = json.loads((self.home / "runs" / old / "run.json").read_text())
+        self.assertEqual(saved["outcome"], "ask")  # source untouched
+
+    def test_bad_resume_exits_4(self):
+        for rid in ("nope", "20200101-000000-abcd"):
+            r = self.adin("run", "--resume", rid, "--answer", "x")
+            self.assertEqual(r.returncode, 4, rid)
+            self.assertNotIn("Traceback", r.stderr)
+
+    def test_corrupt_run_json_exits_4(self):
+        d = self.home / "runs" / "20200101-000000-abcd"
+        d.mkdir(parents=True)
+        (d / "run.json").write_text("{not json")
+        r = self.adin("run", "--resume", "20200101-000000-abcd", "--answer", "x")
+        self.assertEqual(r.returncode, 4)
+        self.assertNotIn("Traceback", r.stderr)
+
+
+class TestOther(CliCase):
+    def test_help_lists_subcommands(self):
+        r = self.adin("--help")
+        self.assertEqual(r.returncode, 0)
+        for name in ("run", "triage", "digest", "explore", "server", "stats", "install-instructions", "bench"):
+            self.assertIn(name, r.stdout)
+
+    def test_stubs_exit_4(self):
+        for name in ("install-instructions", "bench"):
+            r = self.adin(name)
+            self.assertEqual(r.returncode, 4)
+            self.assertIn("not yet implemented", r.stderr)
+
+    def test_stats_prints(self):
+        m = metrics.Meter()
+        m.add(1, 1, 0.1)
+        metrics.record("run", "run", "green", m, label="lab", path=str(self.home / "metrics.jsonl"),
+                       extra={"run_id": "x", "repo": "r"})
+        r = self.adin("stats", "--since", "7d", "--label", "lab")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("lab | 1 | 100%", r.stdout)
+
+    def test_triage_preset_from_any_cwd(self):
+        r = self.adin("triage", "--preset", "bukumed", "--repo", str(self.repo), cwd=self.plain)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((self.repo / ".local-executor" / "triage.toml").is_file())
+
+    def test_parse_duration(self):
+        self.assertEqual([cli.parse_duration(x) for x in ("20m", "90s", "1h")], [1200, 90, 3600])
+        with self.assertRaises(ValueError):
+            cli.parse_duration("soon")
+
+    def test_server_status_down(self):
+        env = {**self.env, "LE_URL": "http://127.0.0.1:9/v1/chat/completions"}
+        r = self.adin("server", "status", env=env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not running", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

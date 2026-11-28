@@ -28,6 +28,8 @@ def metrics_path():
         return None
     if env:
         return env
+    if os.environ.get("LE_HOME"):
+        return os.path.join(os.environ["LE_HOME"], "metrics.jsonl")
     return os.path.join(os.environ.get("HOME", os.path.expanduser("~")), ".local/share/local-executor/metrics.jsonl")
 
 
