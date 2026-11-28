@@ -1,0 +1,287 @@
+"""`adin`: the command line that wires the run loop, the report, the server and the ported tools together."""
+import argparse
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from . import agent, client, metrics, paths, report, server
+from .agent import RunConfig, RunResult
+from .client import ServerDown
+from .events import EventWriter
+
+CMD = "adin"
+DELEGATES = {"triage": "local_executor.triage", "digest": "local_executor.digest", "explore": "local_executor.explore"}
+DEFAULT_STEPS, DEFAULT_TIMEOUT_S, DEFAULT_WAIT_S = 30, 1200, 1800
+UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+METRIC_OUTCOME = {"green": "green", "red": "failed", "ask": "need_info", "server_down": "failed"}
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):  # bad arguments are exit 4, not argparse's 2
+        self.print_usage(sys.stderr)
+        print(f"{self.prog}: error: {message}", file=sys.stderr)
+        raise SystemExit(4)
+
+
+def parse_duration(text: str) -> int:
+    """`20m`, `90s`, `1h` (and `7d`); a bare number is seconds."""
+    m = re.fullmatch(r"\s*(\d+)\s*([smhd]?)\s*", str(text))
+    if not m:
+        raise ValueError(f"bad duration {text!r} (use 90s, 20m, 1h)")
+    return int(m.group(1)) * UNITS[m.group(2) or "s"]
+
+
+def _duration(text):
+    try:
+        return parse_duration(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = _Parser(prog=CMD, description="Let the local model edit a repo until a check command passes.",
+                epilog="exit codes: 0 green, 1 red (files restored), 2 server down, 3 the model asks a question, "
+                       "4 bad args, 5 GPU busy, 130 interrupted")
+    sub = p.add_subparsers(dest="cmd", metavar="COMMAND", parser_class=_Parser)
+    r = sub.add_parser("run", help="run a task until the check passes")
+    r.add_argument("goal", nargs="?", help="what to do")
+    r.add_argument("--check", help="shell command that must pass")
+    r.add_argument("--brief", help="extra context: TEXT or @file")
+    r.add_argument("--file", action="append", default=[], metavar="PATH", help="a file to look at first (repeatable)")
+    r.add_argument("--protect", action="append", default=[], metavar="PATH", help="read-only for the model (repeatable)")
+    r.add_argument("--repo", default=".", help="git repo (default: cwd)")
+    r.add_argument("--steps", type=int, help=f"step limit (default {DEFAULT_STEPS})")
+    r.add_argument("--timeout", type=_duration, help="run time limit (default 20m)")
+    r.add_argument("--wait", type=_duration, help="how long to wait for the GPU (default 30m)")
+    r.add_argument("--keep", action="store_true", default=None, help="keep the edits of a red run")
+    r.add_argument("--label")
+    r.add_argument("--json", action="store_true", help="print the report as one JSON object")
+    r.add_argument("--resume", metavar="ID", help="continue a run that asked a question")
+    r.add_argument("--answer", help="the answer, with --resume")
+    for name, text in (("triage", "triage tickets (local model)"), ("digest", "digest a command's output"),
+                       ("explore", "answer a question about a repo")):
+        sub.add_parser(name, help=text, add_help=False)
+    sv = sub.add_parser("server", help="server start|stop|status")
+    sv.add_argument("action", nargs="?", choices=["start", "stop", "status"])
+    st = sub.add_parser("stats", help="runs, green rate, retries per label")
+    st.add_argument("--since", type=_duration, help="e.g. 7d")
+    st.add_argument("--label")
+    sub.add_parser("install-instructions", help="install the instructions for Claude (not yet implemented)")
+    sub.add_parser("bench", help="benchmark (not yet implemented)")
+    return p
+
+
+def _say(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
+class _Progress:
+    """The event stream to disk, plus one short progress line per step on stderr (plain text, no colour)."""
+
+    def __init__(self, run_id: str):
+        self.inner = EventWriter(run_id)
+        self.run_id = run_id
+
+    def emit(self, type: str, **data) -> None:
+        self.inner.emit(type, **data)
+        line = None
+        if type == "action":
+            line = f"step {data.get('n')}: {data.get('action')} {str(data.get('note') or '')[:100]}".rstrip()
+        elif type == "check":
+            line = f"step {data.get('n')}: check {'green' if data.get('green') else 'red'}"
+        elif type == "edit":
+            line = f"step {data.get('n')}: edit {data.get('path')}"
+        elif type == "rollback":
+            line = f"step {data.get('n')}: rollback ({data.get('reason')})"
+        elif type == "ask":
+            line = f"step {data.get('n')}: asks a question"
+        elif type == "run_start":
+            line = f"run {self.run_id} started"
+        if line:
+            _say(f"{CMD}: {line}")
+
+
+def _is_git_repo(repo: Path) -> bool:
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"], capture_output=True,
+                           text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 and r.stdout.strip() == "true"
+
+
+def _bad(msg: str) -> int:
+    _say(f"{CMD}: {msg}")
+    return 4
+
+
+def _print_result(a, run_id: str, res: RunResult) -> None:
+    print(report.render_json(run_id, res) if a.json else report.render_text(run_id, res))
+
+
+def _simple_result(outcome: str, code: int, note: str) -> RunResult:
+    return RunResult(outcome=outcome, exit_code=code, steps=0, checks=0, seconds=0.0, usage=client.Usage(0, 0, 0.0),
+                     files=[], check_summary="not run", model_summary=note, question=None, log=[], diff="",
+                     test_edits=[], keep_green=False, brief_tokens=0, brief_cut=False)
+
+
+def _config(a):
+    """Build the RunConfig from the flags (or the saved run); returns (cfg, error_message)."""
+    brief = a.brief
+    if brief and brief.startswith("@"):
+        try:
+            brief = Path(brief[1:]).expanduser().read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            return None, f"cannot read brief file: {e}"
+    if a.resume:
+        try:
+            cfg = report.load_resume(a.resume)
+        except (ValueError, FileNotFoundError, json.JSONDecodeError, KeyError, TypeError) as e:
+            return None, f"cannot resume {a.resume!r}: {str(e).splitlines()[0] if str(e) else type(e).__name__}"
+        cfg.answer = a.answer
+        if a.check:
+            cfg.check = a.check
+        if brief is not None:
+            cfg.brief = brief
+        if a.repo != ".":
+            cfg.repo = str(Path(a.repo).expanduser().resolve())
+        if a.file:
+            cfg.hints = list(a.file)
+        if a.protect:
+            cfg.protect = list(a.protect)
+        for name, val in (("steps", a.steps), ("timeout_s", a.timeout), ("keep", a.keep), ("label", a.label)):
+            if val is not None:
+                setattr(cfg, name, val)
+    else:
+        if not a.goal:
+            return None, "give a goal, or --resume ID"
+        if not a.check:
+            return None, "--check COMMAND is required"
+        cfg = RunConfig(goal=a.goal, check=a.check, repo=str(Path(a.repo).expanduser().resolve()), brief=brief or "",
+                        hints=list(a.file), protect=list(a.protect), steps=a.steps or DEFAULT_STEPS,
+                        timeout_s=a.timeout or DEFAULT_TIMEOUT_S, keep=bool(a.keep), label=a.label)
+    cfg.run_id = report.new_run_id()  # always fresh: a resumed run never overwrites its source
+    return cfg, None
+
+
+def _metrics(cfg: RunConfig, run_id: str, res: RunResult) -> None:
+    meter = metrics.Meter()
+    meter.add(res.usage[0], res.usage[1], res.usage[2])
+    metrics.record("run", "resume" if cfg.resume_log else "run", METRIC_OUTCOME.get(res.outcome, "failed"), meter,
+                   label=cfg.label,
+                   extra={"run_id": run_id, "steps": res.steps, "checks": res.checks, "repo": cfg.repo,
+                          "kind": cfg.kind, "run_outcome": res.outcome})
+
+
+def cmd_run(a) -> int:
+    cfg, err = _config(a)
+    if err:
+        return _bad(err)
+    repo = Path(cfg.repo)
+    if not repo.is_dir() or not _is_git_repo(repo):
+        return _bad(f"not a git repository: {repo}")
+    run_id = cfg.run_id
+    wait = a.wait if a.wait is not None else DEFAULT_WAIT_S
+    fake = bool(os.environ.get("LE_FAKE_SCRIPT"))
+    try:
+        try:
+            with server.gpu_lock(wait):
+                if not fake:
+                    server.ensure_up()
+                res = agent.run(cfg, events=_Progress(run_id))
+        except server.Busy:
+            msg = f"GPU busy for {wait}s; do the task yourself or retry later"
+            print(json.dumps({"run_id": run_id, "outcome": "busy", "exit_code": 5, "message": msg}) if a.json
+                  else f"{CMD}: GPU BUSY — {msg}")
+            return 5
+        except ServerDown as e:
+            res = _simple_result("server_down", 2, f"{e}; do the task yourself")
+            res.check_summary = "not run — the local model server is down: do the task yourself"
+            _print_result(a, run_id, res)
+            return 2
+    except KeyboardInterrupt as e:
+        msg = f"{CMD}: INTERRUPTED — {e}" if str(e) else f"{CMD}: INTERRUPTED — touched files restored"
+        if a.json:
+            print(json.dumps({"run_id": run_id, "outcome": "interrupted", "exit_code": 130, "message": str(e)}))
+        else:
+            print(msg)
+        return 130
+    try:
+        report.save_run(run_id, cfg, res)
+    except OSError as e:
+        _say(f"{CMD}: could not save run: {e}")
+    _metrics(cfg, run_id, res)
+    _print_result(a, run_id, res)
+    return res.exit_code
+
+
+def cmd_stats(a) -> int:
+    since = None
+    if a.since is not None:
+        since = (datetime.now(metrics.WIB) - timedelta(seconds=a.since)).date().isoformat()
+    path = metrics.metrics_path()
+    if not path:
+        print("metrics disabled (LOCAL_EXECUTOR_METRICS=off)")
+        return 0
+    rows = metrics.filter_rows(metrics.load(path), since, a.label)
+    from . import claude_tokens
+    print(metrics.format_stats(metrics.stats_rows(rows, claude_tokens.DEFAULT_PROJECTS_ROOT)))
+    return 0
+
+
+def _stub(name: str) -> int:
+    print(f"{CMD} {name}: not yet implemented", file=sys.stderr)
+    return 4
+
+
+def _delegate(name: str, rest: list) -> int:
+    import importlib
+    mod = importlib.import_module(DELEGATES[name])
+    old = sys.argv
+    sys.argv = [f"{CMD} {name}"] + rest
+    try:
+        rc = mod.main(rest) if name != "triage" else mod.main()
+    except SystemExit as e:
+        rc = e.code
+    finally:
+        sys.argv = old
+    return rc if isinstance(rc, int) else (0 if rc is None else 1)
+
+
+def _on_sigterm(signum, frame):
+    raise KeyboardInterrupt(f"signal {signum}")
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        if argv and argv[0] in DELEGATES:
+            return _delegate(argv[0], argv[1:])
+        a = build_parser().parse_args(argv)
+        if a.cmd is None:
+            build_parser().print_help()
+            return 4
+        if threading_main():
+            signal.signal(signal.SIGTERM, _on_sigterm)
+        if a.cmd == "run":
+            return cmd_run(a)
+        if a.cmd == "server":
+            return server.main([a.action] if a.action else ["status"])
+        if a.cmd == "stats":
+            return cmd_stats(a)
+        return _stub(a.cmd)
+    except KeyboardInterrupt:
+        _say(f"{CMD}: interrupted")
+        return 130
+    except BrokenPipeError:
+        return 0
+
+
+def threading_main() -> bool:
+    import threading
+    return threading.current_thread() is threading.main_thread()
