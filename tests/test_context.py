@@ -69,6 +69,27 @@ class ContextTest(unittest.TestCase):
         idx = [out.index(s) for s in ("GOAL", "BRIEF", "a.py", "MEM", "MAP", "RESULT-1")]
         self.assertEqual(idx, sorted(idx))
 
+    def test_brief_flags(self):
+        c = Context("G", [], "", "", brief="x " * 20000)
+        self.assertTrue(c.brief_cut)
+        self.assertLessEqual(c.brief_tokens, 3000)
+        c = Context("G", [], "", "", brief="short")
+        self.assertFalse(c.brief_cut)
+
+    def test_memory_truncated_marker(self):
+        c = Context("G", [], "", "MEM " * 5000, budget=800)
+        out = c.render()
+        self.assertTrue(out.rstrip().endswith("… truncated"))
+        self.assertLessEqual(estimate_tokens(out), 800)
+
+    def test_huge_args_shrunk(self):
+        c = Context("G", [], "", "")
+        c.add(Step(1, "create", {"path": "a.py", "content": "z" * 40000}, "ok", "c"))
+        out = c.render()
+        self.assertLessEqual(estimate_tokens(out), c.budget)
+        self.assertLess(len(out), 2000)
+        self.assertIn("chars cut", out)
+
 
 class RepoMapTest(unittest.TestCase):
     def test_repo_map_matches_goal_words(self):
@@ -83,6 +104,18 @@ class RepoMapTest(unittest.TestCase):
             self.assertIn("src/cart/total.ts", out)
             self.assertIn("src/", out)
             self.assertNotIn("src/user/name.ts", out)
+
+    def test_repo_map_match_beyond_list_cap(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            (repo / "aaa").mkdir()
+            for i in range(300):
+                (repo / "aaa" / f"f{i:03}.txt").write_text("x")
+            (repo / "zzz").mkdir()
+            (repo / "zzz" / "cart.ts").write_text("x")
+            out = repo_map(Workspace(repo, set(), []), "cart rounding")
+            self.assertIn("zzz/cart.ts", out)
 
 
 if __name__ == "__main__":
