@@ -244,10 +244,12 @@ def cmd_init(a) -> int:
     if a.global_:
         print(init.init_global())
         return 0
-    repo = Path(a.repo).expanduser().resolve()
-    summary = init.init_repo(repo, learn_docs=a.learn, preset=a.preset)
-    print(summary)
-    return 4 if "not a git repo" in summary.splitlines()[0] else 0
+    try:
+        print(init.init_repo(Path(a.repo).expanduser().resolve(), learn_docs=a.learn, preset=a.preset))
+    except init.NotGitRepo as e:
+        print(e)
+        return 4
+    return 0
 
 
 def _stub(name: str) -> int:

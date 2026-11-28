@@ -1,7 +1,9 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -76,8 +78,53 @@ class InitTest(unittest.TestCase):
 
         def down(*a, **k):
             raise client.ServerDown("x")
-        out = init.init_repo(self.repo, learn_docs=True, learn_fn=lambda r: init.learn(r, ask=down))
+        with mock.patch.object(init.server, "ensure_up"):
+            out = init.init_repo(self.repo, learn_docs=True, learn_fn=lambda r: init.learn(r, ask=down))
         self.assertIn("learn skipped: server down", out)
+
+    def test_learn_autostarts_server(self):
+        (self.repo / "CLAUDE.md").write_text("rules")
+        with mock.patch.object(init.server, "ensure_up") as up:
+            init.init_repo(self.repo, learn_docs=True, learn_fn=lambda r: [])
+        up.assert_called_once()
+        with mock.patch.object(init.server, "ensure_up", side_effect=client.ServerDown("off")):
+            out = init.init_repo(self.repo, learn_docs=True, learn_fn=lambda r: self.fail("asked"))
+        self.assertIn("learn skipped: server down", out)
+
+    def test_preset_not_overwritten(self):
+        d = self.repo / ".local-executor"
+        d.mkdir()
+        (d / "triage.toml").write_text("mine")
+        out = init.init_repo(self.repo, preset="bukumed")
+        self.assertIn("preset: already present (kept)", out)
+        self.assertEqual((d / "triage.toml").read_text(), "mine")
+
+    def test_subdir_resolves_to_root(self):
+        sub = self.repo / "a" / "b"
+        sub.mkdir(parents=True)
+        init.init_repo(sub)
+        self.assertTrue((self.repo / ".local-executor" / "notes.md").exists() or
+                        (self.repo / ".local-executor" / "init.json").exists())
+        self.assertFalse((sub / ".local-executor").exists())
+
+    def test_deleted_and_rewritten_seed_not_readded(self):
+        facts = {"test": "pnpm test (x)", "lint": "pnpm lint (x)"}
+        init.seed_notes(self.repo, facts)
+        p = self.repo / ".local-executor" / "notes.md"
+        p.write_text("- run lint via make\n")  # test deleted, lint rewritten
+        self.assertEqual(init.seed_notes(self.repo, facts), [])
+        self.assertEqual(p.read_text(), "- run lint via make\n")
+
+    def test_cli_exit_4_and_repo_flag(self):
+        from local_executor import cli
+        (self.repo / "go.mod").write_text("module x\n")
+        plain = self.root / "plain"
+        plain.mkdir()
+        with mock.patch("sys.stdout"):
+            self.assertEqual(cli.main(["init", "--repo", str(plain)]), 4)
+            self.assertEqual(cli.main(["init", "--repo", str(self.repo)]), 0)
+        self.assertTrue((self.repo / ".local-executor").is_dir())
+        self.assertEqual(list(plain.iterdir()), [])
 
     def test_preset_installed(self):
         init.init_repo(self.repo, preset="bukumed")
@@ -86,8 +133,9 @@ class InitTest(unittest.TestCase):
     def test_not_git_repo(self):
         plain = self.root / "plain"
         plain.mkdir()
-        out = init.init_repo(plain)
-        self.assertIn("not a git repo", out)
+        with self.assertRaises(init.NotGitRepo) as cm:
+            init.init_repo(plain)
+        self.assertIn("not a git repo", str(cm.exception))
         self.assertEqual(list(plain.iterdir()), [])
 
     def test_second_run_changes_nothing(self):
@@ -104,11 +152,28 @@ class InitTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("/nonexistent/m.gguf", detail)
 
-    def test_global_without_install_module(self):
-        with mock.patch.object(init, "doctor", return_value=[("git", True, "x")]):
-            out = init.init_global()
-        self.assertIn("git", out)
+    def _global(self, install_mod):
+        with mock.patch.object(init, "doctor", return_value=[("git", True, "x")]), \
+                mock.patch.dict(sys.modules, {"local_executor.install": install_mod}):
+            return init.init_global()
 
+    def test_global_without_install_module(self):
+        out = self._global(None)  # None in sys.modules: import fails
+        self.assertIn("run after Task 11", out)
+
+    def test_global_with_fake_install_module(self):
+        fake = types.ModuleType("local_executor.install")
+        fake.install = lambda: "installed 2 files"
+        self.assertIn("installed 2 files", self._global(fake))
+
+    def test_global_reports_started_server(self):
+        res = [("llama-server", True, "x"), ("model file", True, "x"), ("server", False, "x")]
+        with mock.patch.object(init, "doctor", return_value=res) as d, \
+                mock.patch.object(init.server, "ensure_up"), \
+                mock.patch.dict(sys.modules, {"local_executor.install": None}):
+            out = init.init_global()
+        self.assertEqual(d.call_count, 1)
+        self.assertIn("server started (stops itself after 10 min idle)", out)
 
 if __name__ == "__main__":
     unittest.main()
