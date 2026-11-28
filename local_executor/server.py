@@ -193,7 +193,9 @@ def _watchdog_running() -> bool:
 def _spawn_watchdog() -> None:
     if _watchdog_running():
         return
+    # cwd = the repo root, so `-m local_executor.server` imports wherever `le` was started from
     p = subprocess.Popen([sys.executable, "-m", "local_executor.server", "--watchdog"], start_new_session=True,
+                         cwd=Path(__file__).resolve().parents[1],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     _pidfile("watchdog.pid").write_text(str(p.pid))
 
@@ -203,6 +205,7 @@ def ensure_up(autostart: bool = True, timeout: int = 150) -> None:
     Raises ServerDown when it can't start; a dead process or OOM in the log fails at once, not at the timeout."""
     if client.health():
         touch()
+        _spawn_watchdog()
         return
     if not autostart or os.environ.get("LE_AUTOSTART") == "0":
         raise ServerDown(f"model server not running at {client.URL} (autostart off)")
@@ -210,6 +213,7 @@ def ensure_up(autostart: bool = True, timeout: int = 150) -> None:
         fcntl.flock(lk, fcntl.LOCK_EX)
         if client.health():
             touch()
+            _spawn_watchdog()
             return
         cmd = build_cmd(port=_port())
         if not os.access(cmd[0], os.X_OK):
@@ -238,24 +242,46 @@ def ensure_up(autostart: bool = True, timeout: int = 150) -> None:
         raise ServerDown(f"llama-server not healthy after {timeout}s — see {log}")
 
 
+def _is_llama(pid: int) -> bool:
+    try:
+        return b"llama-server" in Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+
+
 def stop() -> bool:
     """Stop the server; True when something was stopped."""
+    pf = _pidfile("server.pid")
     try:
-        pid = int(_pidfile("server.pid").read_text())
-        os.killpg(pid, signal.SIGTERM)
-        _pidfile("server.pid").unlink(missing_ok=True)
-        return True
+        pid = int(pf.read_text())
     except (OSError, ValueError):
-        pass
-    return subprocess.run(["pkill", "-f", f"llama-server.*--port {_port()}"], capture_output=True).returncode == 0
+        pid = 0
+    if pid and _is_llama(pid):
+        try:
+            os.killpg(pid, signal.SIGTERM)
+            pf.unlink(missing_ok=True)
+            return True
+        except OSError:
+            pass
+    pf.unlink(missing_ok=True)  # stale: process gone or not ours
+    return subprocess.run(["pkill", "-f", rf"llama-server.*--port {_port()}( |$)"], capture_output=True).returncode == 0
+
+
+def _server_alive() -> bool:
+    try:
+        return _live(int(_pidfile("server.pid").read_text()))
+    except (OSError, ValueError):
+        return False
 
 
 def watchdog_loop() -> int:
-    """Every TICK_S: stop the server once idle, then exit."""
+    """Every TICK_S: stop the server once idle, then exit. Exits (without stopping) when the server process is
+    gone. Health is not consulted: llama-server answers 503 while loading a big model."""
     _pidfile("watchdog.pid").write_text(str(os.getpid()))
+    (paths.home() / "watchdog.started").write_text(str(time.time()))
     while True:
         time.sleep(TICK_S)
-        if not client.health():
+        if not _server_alive():
             return 0
         if watchdog_tick(time.time(), last_used(), _locked()):
             stop()

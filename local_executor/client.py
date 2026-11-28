@@ -24,6 +24,14 @@ class BadOutput(Exception):
     """The model's answer was not valid JSON (or kept looping)."""
 
 
+class RequestRejected(BadOutput):
+    """The server answered 4xx (e.g. 400 "request exceeds the available context size"); retrying won't help."""
+
+    def __init__(self, status: int, body: str):
+        super().__init__(f"server rejected the request: HTTP {status}: {body[:300]}")
+        self.status, self.body = status, body
+
+
 class Usage(NamedTuple):
     prompt_tokens: int
     completion_tokens: int
@@ -158,6 +166,13 @@ def ask_action(system: str, user: str, schema: dict, max_tokens: int = 4096, tem
             if attempt:
                 raise BadOutput(f"reasoning looped twice: {e}") from e
             continue
+        except urllib.error.HTTPError as e:  # before URLError: it is a subclass
+            body = e.read().decode(errors="replace") if hasattr(e, "read") else ""
+            if 400 <= e.code < 500:
+                raise RequestRejected(e.code, body) from e
+            raise ServerDown(f"model server error at {URL}: HTTP {e.code}: {body[:200]}") from e
+        except ValueError as e:  # malformed SSE data line (ReasoningLoop is handled above)
+            raise BadOutput(f"malformed stream from server: {e}") from e
         except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
             raise ServerDown(f"model server unreachable at {URL}: {e}") from e
         try:

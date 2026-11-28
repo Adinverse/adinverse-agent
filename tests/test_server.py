@@ -83,6 +83,63 @@ class BuildCmdTest(unittest.TestCase):
             server.build_cmd(profile="nope")
 
 
+class WatchdogProcessTest(HomeTestCase):
+    def test_watchdog_spawns_from_foreign_cwd(self):
+        old = os.getcwd()
+        other = tempfile.mkdtemp()
+        os.chdir(other)
+        self.addCleanup(os.chdir, old)
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            os.environ["LE_HOME"] = self.tmp.name
+            server._spawn_watchdog()
+        pid = int((Path(self.tmp.name) / "watchdog.pid").read_text())
+        self.addCleanup(lambda: os.kill(pid, 9) if server._live(pid) else None)
+        marker = Path(self.tmp.name) / "watchdog.started"
+        for _ in range(50):
+            if marker.exists():
+                break
+            time.sleep(0.1)
+        self.assertTrue(marker.exists(), "watchdog child never started (import error?)")
+
+    def test_loop_survives_unhealthy_and_exits_when_server_dies(self):
+        (Path(self.tmp.name) / "server.pid").write_text(str(os.getpid()))
+        ticks = []
+
+        def fake_sleep(_):
+            ticks.append(1)
+            if len(ticks) == 3:
+                (Path(self.tmp.name) / "server.pid").write_text("99999999")
+        with mock.patch.object(client, "health", return_value=False), \
+                mock.patch.object(server, "stop") as stop, mock.patch.object(server.time, "sleep", fake_sleep):
+            touch_now = time.time()
+            (Path(self.tmp.name) / "last_used").write_text(str(touch_now))
+            self.assertEqual(server.watchdog_loop(), 0)
+        self.assertEqual(len(ticks), 3)  # did not quit on the failed health checks
+        stop.assert_not_called()
+
+    def test_loop_stops_server_when_idle(self):
+        (Path(self.tmp.name) / "server.pid").write_text(str(os.getpid()))
+        (Path(self.tmp.name) / "last_used").write_text("1")
+        with mock.patch.object(server, "stop") as stop, mock.patch.object(server.time, "sleep"):
+            self.assertEqual(server.watchdog_loop(), 0)
+        stop.assert_called_once()
+
+    def test_ensure_up_healthy_respawns_watchdog(self):
+        with mock.patch.object(client, "health", return_value=True), \
+                mock.patch.object(server, "_spawn_watchdog") as spawn:
+            server.ensure_up()
+        spawn.assert_called_once()
+
+    def test_stop_ignores_stale_pidfile(self):
+        pf = Path(self.tmp.name) / "server.pid"
+        pf.write_text(str(os.getpid()))  # alive, but not a llama-server
+        with mock.patch.object(server.subprocess, "run") as run:
+            run.return_value.returncode = 1
+            self.assertFalse(server.stop())
+        self.assertFalse(pf.exists())
+
+
 class EnsureUpTest(HomeTestCase):
     def _fake(self, body: str) -> str:
         p = Path(self.tmp.name) / "fake-llama"
