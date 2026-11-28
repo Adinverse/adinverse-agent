@@ -2,7 +2,28 @@ import os
 import sys
 import unittest
 
-from local_executor.triage import Hit, clean_term, final_verdict, guardrails, is_locale, merge_terms, other_repo_signal, quoted_strings
+import tempfile
+from pathlib import Path
+
+from local_executor import triage
+from local_executor.triage import (Guardrails as Rails, Hit, clean_term, install_preset, is_locale, load_guardrails,
+                                   merge_terms, preset_path, quoted_strings)
+
+# The v1 guardrail tests run unchanged against the example preset (v1's default repo was web-app).
+RAILS = triage.load_guardrails_file(preset_path("example"))
+
+
+def final_verdict(decision, hits, ticket="", repo="web-app", exists=lambda p: True):
+    return triage.final_verdict(decision, hits, ticket, repo, exists, RAILS)
+
+
+def guardrails(decision, hits, ticket="", repo="web-app", exists=lambda p: True):
+    return triage.guardrails(decision, hits, ticket, repo, exists, RAILS)
+
+
+def other_repo_signal(ticket, repo):
+    return triage.other_repo_signal(ticket, repo, RAILS)
+
 
 OK = {"verdict": "local", "effort": "medium", "files": ["src/a.tsx"], "estimated_edits": 2, "needs_new_logic": False,
       "touches_api_or_backend": False, "touches_money_or_critical_calc": False,
@@ -131,6 +152,48 @@ class OtherRepo(unittest.TestCase):
     def test_backend_words_only_flag_for_frontend(self):
         self.assertEqual(other_repo_signal("rows already in the database", "web-app"), "database")
         self.assertEqual(other_repo_signal("rows already in the database", "ledger"), "")
+
+
+class RepoConfig(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def write(self, text):
+        d = self.repo / ".local-executor"
+        d.mkdir()
+        (d / "triage.toml").write_text(text)
+
+    def test_no_config_no_preset_rules(self):
+        rails = load_guardrails(self.repo)
+        self.assertEqual(rails, Rails())
+        ticket = "the ledger report and a database migration, data loss, worker cron"
+        self.assertEqual(triage.final_verdict(OK, HITS, ticket, "web-app", rails=rails), ("local", []))
+
+    def test_config_keys(self):
+        self.write('force_claude_keywords = ["payment"]\nforce_claude_paths = ["src/billing/*"]\n'
+                   'other_repos = ["billing"]\n')
+        rails = load_guardrails(self.repo)
+        fv = lambda d, t="": triage.final_verdict(d, HITS, t, "web", rails=rails)
+        self.assertEqual(fv(OK)[0], "local")
+        self.assertEqual(fv(OK, "fix Payment label")[0], "claude")
+        self.assertEqual(fv(OK, "also in billing")[0], "claude")
+        self.assertEqual(fv({**OK, "files": ["src/billing/a.ts"]}, "x")[0], "claude")
+
+    def test_bad_config_value_is_an_error(self):
+        self.write('other_repos = "billing"\n')
+        with self.assertRaises(ValueError):
+            load_guardrails(self.repo)
+
+    def test_install_preset_roundtrip(self):
+        dest = install_preset("example", self.repo)
+        self.assertEqual(dest, self.repo / ".local-executor" / "triage.toml")
+        self.assertEqual(load_guardrails(self.repo), RAILS)
+
+    def test_unknown_preset(self):
+        with self.assertRaises(ValueError):
+            install_preset("../nope", self.repo)
 
 
 class IsLocale(unittest.TestCase):

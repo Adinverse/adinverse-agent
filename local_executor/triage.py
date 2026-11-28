@@ -9,13 +9,17 @@ other way round. Offline model = `claude`.
 
 Usage:
   triage.py TICKET_FILE... --repo PATH|TEMPLATE [--jobs N] [--quiet]   ('-' reads stdin)
+  triage.py --repo PATH --preset NAME        install presets/NAME.toml as PATH/.local-executor/triage.toml
   TEMPLATE example: ~/Workspaces/myproject/{repo}/.worktrees/main-ref, filled from each ticket's 'Repo:' line
+
+Per-repo guardrails live in <repo>/.local-executor/triage.toml (see load_guardrails); without it
+there are none beyond the model-independent checks.
 
 Routing is by the effort the ticket needs, not its Jira priority: low/medium effort -> local
 (Claude investigates, writes the failing test and the edit specs; the local model writes the code),
 high effort -> Claude does the whole ticket.
 
-Exit codes: 0 = local, 1 = claude, 2 = claude because the local model is offline.
+Exit codes: 0 = local (delegate with `le run`), 1 = claude, 2 = claude because the local model is offline.
 """
 import argparse
 import io
@@ -24,10 +28,14 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tomllib
 import urllib.error
 import urllib.request
+from fnmatch import fnmatch
+from pathlib import Path
 from typing import List, NamedTuple
 
 from .exec_edit import URL, ReasoningLoop, View, ask_json
@@ -38,18 +46,6 @@ MAX_EDITS = 12         # exec_edit calls the model expects to need
 LOCAL_EFFORT = {"low", "medium"}
 MAX_HITS_PER_TERM = 6
 MAX_TERMS = 10
-SERVICES = ("web-app", "ledger", "core-v2", "backend-api", "acme-core", "acme-sync", "importer",
-            "callbacks", "jobs", "notifications", "providers", "users", "payments", "logs", "infra")
-# Names that are also ordinary words in tickets; only flagged when written as a repo (`payments/`, "payments repo").
-AMBIGUOUS_SERVICES = ("users", "payments", "logs", "providers", "notifications", "infra")
-# Work that is not "apply a known edit": unverified findings, races, data loss.
-RISK_SIGNAL = re.compile(r"data[- ]loss|needs verification|not reproduced|suspected|\brace\b|"
-                         r"root cause:?\s*unknown|waiting for .{0,40}decision", re.I)
-# Scope that is high effort by definition, whatever the model rates it.
-HIGH_EFFORT_SIGNAL = re.compile(r"\bworker\b|\bcron\b|\bnew (endpoint|table|page|service)\b|"
-                                r"\b(tabel|table) `?[a-z_]+_[a-z_]+|\bmigration\b|\b(POST|PUT|PATCH|DELETE) /v\d|"
-                                r"\bapi/schemas/|\bopenapi\b|bump (the )?\w+ dependency", re.I)
-FRONTEND_ONLY_SIGNAL = re.compile(r"\.go\b|\bbackend\b|\bdatabase\b|\bmigration\b|\bendpoint\b", re.I)
 EXCLUDE = [":(exclude)**/__tests__/**", ":(exclude)tests/**", ":(exclude)docs/**",
            ":(exclude).claude/**", ":(exclude)**/*.test.*", ":(exclude)**/node_modules/**"]
 
@@ -137,37 +133,88 @@ def is_locale(path: str) -> bool:
     return path.startswith("locales/") or "/locales/" in path or "/i18n/" in path
 
 
-def other_repo_signal(ticket: str, repo: str) -> str:
+class Guardrails(NamedTuple):
+    """Per-repo rules from <repo>/.local-executor/triage.toml. All empty = no extra guardrails.
+
+    force_claude_keywords: regexes (case-insensitive) on the ticket text; a match forces claude.
+    force_claude_paths: globs; a file the model plans to change that matches forces claude.
+    other_repos: names of sibling repos; naming one (other than this repo) forces claude.
+    other_repos_ambiguous: subset of names that are also ordinary words; only counted as `name/`,
+        "name repo" or `name#1`.
+    frontend_repos / frontend_only_keywords: in a repo listed in frontend_repos, a keyword match
+        means the ticket needs a backend and forces claude.
+    """
+    force_claude_keywords: tuple = ()
+    force_claude_paths: tuple = ()
+    other_repos: tuple = ()
+    other_repos_ambiguous: tuple = ()
+    frontend_repos: tuple = ()
+    frontend_only_keywords: tuple = ()
+
+
+def _strings(data: dict, key: str) -> tuple:
+    value = data.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ValueError(f"triage.toml: '{key}' must be a list of strings")
+    return tuple(value)
+
+
+def load_guardrails_file(path: Path) -> Guardrails:
+    with open(path, "rb") as f:
+        data = tomllib.load(f)
+    return Guardrails(*(_strings(data, k) for k in Guardrails._fields))
+
+
+def load_guardrails(repo: Path) -> Guardrails:
+    """<repo>/.local-executor/triage.toml; no file = no extra guardrails."""
+    path = Path(repo) / ".local-executor" / "triage.toml"
+    return load_guardrails_file(path) if path.is_file() else Guardrails()
+
+
+def preset_path(name: str) -> Path:
+    return Path(__file__).resolve().parent.parent / "presets" / f"{name}.toml"
+
+
+def install_preset(name: str, repo: Path) -> Path:
+    """Copy presets/<name>.toml to <repo>/.local-executor/triage.toml; returns the new path."""
+    if not re.fullmatch(r"[\w-]+", name) or not preset_path(name).is_file():
+        raise ValueError(f"unknown triage preset '{name}'")
+    dest = Path(repo) / ".local-executor" / "triage.toml"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(preset_path(name), dest)
+    return dest
+
+
+def other_repo_signal(ticket: str, repo: str, rails: Guardrails = Guardrails()) -> str:
     """First sign that the ticket needs a repo other than `repo` (e.g. 'web-app'); '' if none."""
-    for name in SERVICES:
+    for name in rails.other_repos:
         if name == repo:
             continue
-        pat = rf"\b{re.escape(name)}(/|\s+repo\b|#\d)" if name in AMBIGUOUS_SERVICES else rf"\b{re.escape(name)}\b"
+        pat = (rf"\b{re.escape(name)}(/|\s+repo\b|#\d)" if name in rails.other_repos_ambiguous
+               else rf"\b{re.escape(name)}\b")
         m = re.search(pat, ticket, re.I)
         if m:
             return m.group(0)
-    if repo == "web-app":
-        m = FRONTEND_ONLY_SIGNAL.search(ticket)
+    if repo in rails.frontend_repos and rails.frontend_only_keywords:
+        m = re.search("|".join(rails.frontend_only_keywords), ticket, re.I)
         if m:
             return m.group(0)
     return ""
 
 
-def guardrails(decision: dict, hits: List[Hit], ticket: str = "", repo: str = "web-app",
-               exists=lambda path: True) -> List[str]:
+def guardrails(decision: dict, hits: List[Hit], ticket: str = "", repo: str = "",
+               exists=lambda path: True, rails: Guardrails = Guardrails()) -> List[str]:
     """Reasons that force `claude`. Empty list = the model's `local` stands."""
     why = []
-    signal = other_repo_signal(ticket, repo)
+    signal = other_repo_signal(ticket, repo, rails)
     if signal:
         why.append(f"ticket points beyond the {repo} repo ('{signal}')")
     if not hits:
         why.append("search found no code for this ticket")
-    risk = RISK_SIGNAL.search(ticket)
-    if risk:
-        why.append(f"ticket is not a known edit yet ('{risk.group(0)}')")
-    big = HIGH_EFFORT_SIGNAL.search(ticket)
-    if big:
-        why.append(f"ticket scope is high effort ('{big.group(0)}')")
+    if rails.force_claude_keywords:
+        m = re.search("|".join(f"(?:{k})" for k in rails.force_claude_keywords), ticket, re.I)
+        if m:
+            why.append(f"ticket matches a repo guardrail keyword ('{m.group(0)}')")
     seen = {h.path for h in hits}
     claimed = [re.sub(r":\d+(-\d+)?$", "", f) for f in decision.get("files", []) if not is_locale(f)]
     if len(claimed) > MAX_FILES:
@@ -177,6 +224,9 @@ def guardrails(decision: dict, hits: List[Hit], ticket: str = "", repo: str = "w
               and os.path.basename(f) not in ticket]
     if unseen:
         why.append(f"model names files the search never showed: {', '.join(unseen)}")
+    forced = [f for f in claimed if any(fnmatch(f, g) for g in rails.force_claude_paths)]
+    if forced:
+        why.append(f"model would change guarded paths: {', '.join(forced)}")
     if decision.get("verdict") == "local" and not claimed:
         why.append("model named no source file to change")
     effort = decision.get("effort")
@@ -191,9 +241,9 @@ def guardrails(decision: dict, hits: List[Hit], ticket: str = "", repo: str = "w
     return why
 
 
-def final_verdict(decision: dict, hits: List[Hit], ticket: str = "", repo: str = "web-app",
-                  exists=lambda path: True):
-    overrides = guardrails(decision, hits, ticket, repo, exists)
+def final_verdict(decision: dict, hits: List[Hit], ticket: str = "", repo: str = "",
+                  exists=lambda path: True, rails: Guardrails = Guardrails()):
+    overrides = guardrails(decision, hits, ticket, repo, exists, rails)
     verdict = "local" if decision.get("verdict") == "local" and not overrides else "claude"
     return verdict, overrides
 
@@ -257,7 +307,7 @@ class TriageView(View):
             self._print(f"{verdict.upper()}\t{key}\t{reason}{asks}")
             return
         color = self.G if verdict == "local" else self.Y
-        label = "local executor can do this" if verdict == "local" else "needs Claude"
+        label = "delegate with `le run`" if verdict == "local" else "needs Claude"
         if decision.get("effort"):
             label += f" (effort: {decision['effort']})"
         self._bullet(f"Verdict: {verdict} — {label}", color)
@@ -309,7 +359,8 @@ def triage_one(path: str, repo_arg: str, view: "TriageView"):
         metrics.record("triage", "claude", "failed", view.meter, label=key, since=mark)
         return key, "claude", why
     verdict, overrides = final_verdict(decision, hits, ticket, repo_name(repo),
-                                       exists=lambda f: os.path.exists(os.path.join(repo, f)))
+                                       exists=lambda f: os.path.exists(os.path.join(repo, f)),
+                                       rails=load_guardrails(Path(repo)))
     view.verdict(key, verdict, decision, overrides, f"{t1} + {t2}")
     metrics.record("triage", verdict, "green", view.meter, label=key, since=mark)
     effort = decision.get("effort", "?")
@@ -326,13 +377,25 @@ def resolve_repo(repo_arg: str, ticket: str) -> str:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("tickets", nargs="+", help="ticket text files (title + description), '-' for stdin")
+    ap.add_argument("tickets", nargs="*", help="ticket text files (title + description), '-' for stdin")
     ap.add_argument("--repo", required=True,
                     help="git repo to search, or a template like ~/Workspaces/myproject/{repo}/.worktrees/main-ref "
                          "filled from each ticket's 'Repo: <name>' line")
+    ap.add_argument("--preset", metavar="NAME",
+                    help="install presets/NAME.toml as <repo>/.local-executor/triage.toml, then triage as usual")
     ap.add_argument("--jobs", type=int, default=1, help="tickets triaged in parallel (server needs that many slots)")
     ap.add_argument("--quiet", action="store_true", help="one line: VERDICT<TAB>key<TAB>reason")
     a = ap.parse_args()
+    if a.preset:
+        try:
+            dest = install_preset(a.preset, Path(os.path.expanduser(a.repo)))
+        except ValueError as e:
+            ap.error(str(e))
+        print(f"installed {dest}", file=sys.stderr)
+    if not a.tickets:
+        if a.preset:
+            sys.exit(0)
+        ap.error("give at least one ticket file")
 
     base = TriageView(a.quiet)
     color = base.X != ""
