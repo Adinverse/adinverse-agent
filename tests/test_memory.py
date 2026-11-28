@@ -42,11 +42,11 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(text.splitlines().count(".local-executor/"), 1)
 
     def test_stale_lines_skipped(self):
-        memory.append_lessons(self.repo, ["use pnpm", "tests live in t/"], "r1", "d")
-        memory.mark_stale(self.repo, "use pnpm")
+        memory.append_lessons(self.repo, ["use pnpm instead of npm", "tests live in t/ folder"], "r1", "d")
+        memory.mark_stale(self.repo, "use pnpm instead of npm")
         notes = memory.load_notes(self.repo)
-        self.assertNotIn("use pnpm", notes)
-        self.assertIn("tests live in t/", notes)
+        self.assertNotIn("use pnpm instead", notes)
+        self.assertIn("tests live in t/ folder", notes)
 
     def test_notes_capped(self):
         d = self.repo / ".local-executor"
@@ -58,6 +58,43 @@ class MemoryTest(unittest.TestCase):
         self.assertLessEqual(estimate_tokens(out), 2000)
         self.assertIn("lesson number 0399", out)
         self.assertNotIn("lesson number 0000", out)
+
+    def test_overlong_lesson_truncated_and_older_notes_survive(self):
+        memory.append_lessons(self.repo, ["keep this older note please"], "r0", "d")
+        memory.append_lessons(self.repo, ["x" * 9000], "r1", "d")
+        self.assertLessEqual(len(self._notes()[-1]), 330)
+        self.assertIn("keep this older note", memory.load_notes(self.repo))
+        # a pre-existing huge line (hand edited) also must not blank older notes
+        with (self.repo / ".local-executor/notes.md").open("a") as f:
+            f.write("- " + "y" * 20000 + " (r, d)\n")
+        out = memory.load_notes(self.repo)
+        self.assertLessEqual(estimate_tokens(out), 2000)
+        self.assertIn("keep this older note", out)
+
+    def test_mark_stale_guards(self):
+        memory.append_lessons(self.repo, ["run tests with pytest -q", "run tests with pytest -x too", "unique lesson text here"], "r1", "2026-11-28")
+        before = self._notes()
+        memory.mark_stale(self.repo, "test")                # too short
+        memory.mark_stale(self.repo, "2026-11-28 and more")  # suffix only / too vague
+        memory.mark_stale(self.repo, "(r1, 2026-11-28)")     # suffix
+        memory.mark_stale(self.repo, "run tests with pytest")  # ambiguous
+        self.assertEqual(self._notes(), before)
+        memory.mark_stale(self.repo, "UNIQUE lesson")
+        self.assertEqual(self._notes()[:2], before[:2])
+        memory.mark_stale(self.repo, "unique lesson text")
+        self.assertTrue(self._notes()[2].endswith("(stale)"))
+
+    def test_dedupe_whole_text_and_stale_twin(self):
+        memory.append_lessons(self.repo, ["use pnpm for installs"], "r1", "d")
+        memory.append_lessons(self.repo, ["use pnpm", "- Use  PNPM for installs (stale)", "## use pnpm for installs"], "r2", "d")
+        lines = self._notes()
+        self.assertEqual(len(lines), 2)  # "use pnpm" is a different lesson; equal ones skipped
+        memory.mark_stale(self.repo, "use pnpm for installs")
+        memory.append_lessons(self.repo, ["use pnpm for installs"], "r3", "d")
+        lines = self._notes()
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(lines[0].endswith("(stale)"))
+        self.assertTrue(lines[2].startswith("- use pnpm for installs (r3"))
 
     def test_load_notes_missing(self):
         self.assertEqual(memory.load_notes(self.repo), "")
