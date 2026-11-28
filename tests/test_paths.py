@@ -315,3 +315,31 @@ class HeldQueueFormatTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CtxTokensTest(unittest.TestCase):
+    def test_default_env_and_bad_values(self):
+        from unittest import mock
+        from adinverse_agent import paths, server
+        with mock.patch.dict(os.environ, {"ADIN_CTX": ""}):
+            self.assertEqual(paths.ctx_tokens(), 49152)
+        with mock.patch.dict(os.environ, {"ADIN_CTX": "40960"}):
+            self.assertEqual(paths.ctx_tokens(), 40960)
+            cmd = server.build_cmd(profile="qwen27b")
+            self.assertEqual(cmd[cmd.index("-c") + 1], "40960")
+        for bad in ("abc", "100"):
+            with mock.patch.dict(os.environ, {"ADIN_CTX": bad}):
+                self.assertEqual(paths.ctx_tokens(), 49152)
+
+    def test_mtp_profile(self):
+        from unittest import mock
+        from adinverse_agent import paths, server
+        with mock.patch.dict(os.environ, {"ADIN_PROFILE": "mtp", "ADIN_CTX": "", "ADIN_MODEL": "", "ADIN_SERVER_ARGS": ""}):
+            self.assertEqual(paths.ctx_tokens(), 24576)
+            cmd = server.build_cmd()
+            s = " ".join(cmd)
+            self.assertEqual(cmd[cmd.index("-c") + 1], "24576")
+            self.assertIn("qwen3.6-27b-mtp/", s)
+            self.assertIn("--spec-type draft-mtp --spec-draft-n-max 2", s)
+        with mock.patch.dict(os.environ, {"ADIN_PROFILE": "mtp", "ADIN_CTX": "32768"}):
+            self.assertEqual(paths.ctx_tokens(), 32768)

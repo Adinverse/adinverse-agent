@@ -33,6 +33,21 @@ def env(name: str, default: str = "") -> str:
     return default
 
 
+DEFAULT_CTX = 49152
+PROFILE_CTX = {"mtp": 24576}  # MTP's draft head and buffers leave room for only 24k on 16 GB
+
+
+def ctx_tokens() -> int:
+    """The model's context window in tokens (ADIN_CTX, default 48k, 24k for the mtp profile): the server's -c and the
+    agent's budget."""
+    dflt = PROFILE_CTX.get(env("PROFILE", "qwen27b"), DEFAULT_CTX)
+    try:
+        n = int(env("CTX", str(dflt)))
+    except ValueError:
+        return dflt
+    return n if n >= 8192 else dflt
+
+
 def env_raw(name: str):
     """Like env, but a variable that is set to '' counts (ADIN_SAMPLING='' means plain sampling). None = unset."""
     for prefix in _PREFIXES:
