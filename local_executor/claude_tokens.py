@@ -16,6 +16,7 @@ import glob
 import json
 import os
 import sys
+from pathlib import Path
 from datetime import datetime, timedelta
 from typing import NamedTuple, Optional
 
@@ -99,6 +100,139 @@ def read_lines(path, subagents):
     for f in files:
         with open(f, errors="replace") as fh:
             yield from fh
+
+
+DEFAULT_PROJECTS_ROOT = Path("~/.claude-company/projects")
+
+
+def _run_epoch(run_id: str):
+    """Local-time epoch of a run id's YYYYMMDD-HHMMSS prefix; None when it does not parse."""
+    try:
+        return datetime.strptime(run_id[:15], "%Y%m%d-%H%M%S").timestamp()
+    except ValueError:
+        return None
+
+
+def _scan_file(path, needles, chunk=1 << 20):
+    """Which of the byte strings occur in the file: chunked binary read, no JSON parsing."""
+    found, tail = set(), b""
+    keep = max(len(n) for n in needles) - 1
+    with open(path, "rb") as fh:
+        while True:
+            buf = fh.read(chunk)
+            if not buf:
+                break
+            data = tail + buf
+            found |= {n for n in needles if n in data}
+            tail = data[-keep:] if keep else b""
+    return found
+
+
+def _has_result(path, run_id) -> bool:
+    """The id appears inside a tool_result (the report the call returned), not just quoted in text."""
+    return any(d.get("type") == "user" and not _is_user_prompt(d) and run_id in json.dumps(_blocks(d))
+               for d in _entries(path))
+
+
+def find_sessions_for_runs(run_ids, projects_root=DEFAULT_PROJECTS_ROOT) -> dict:
+    """{run_id: transcript} in one pass over the candidate files (sessions and subagents).
+
+    Files older than the oldest run are skipped by mtime; the rest are substring-scanned in binary, newest
+    first, and a hit counts only when the id is in a tool_result of that file. Runs without a session are absent.
+    """
+    ids = list(dict.fromkeys(run_ids))
+    root = Path(projects_root).expanduser()
+    epochs = [e for e in map(_run_epoch, ids) if e is not None]
+    floor = min(epochs) if epochs else 0
+    files = []
+    for f in [*root.glob("*/*.jsonl"), *root.glob("*/*/subagents/*.jsonl")]:
+        try:
+            m = f.stat().st_mtime
+        except OSError:
+            continue
+        if m >= floor:
+            files.append((m, f))
+    out, needles = {}, {i: i.encode() for i in ids}
+    for _, f in sorted(files, key=lambda x: x[0], reverse=True):
+        todo = [n for i, n in needles.items() if i not in out]
+        if not todo:
+            break
+        try:
+            hit = _scan_file(f, todo)
+        except OSError:
+            continue
+        for i, n in needles.items():
+            if i not in out and n in hit and _has_result(f, i):
+                out[i] = f
+    return out
+
+
+def find_session_for_run(run_id: str, projects_root: Path = DEFAULT_PROJECTS_ROOT):
+    return find_sessions_for_runs([run_id], projects_root).get(run_id)
+
+
+def _entries(path):
+    out = []
+    with open(path, errors="replace") as fh:
+        for line in fh:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(d, dict):
+                out.append(d)
+    return out
+
+
+def _blocks(d):
+    c = (d.get("message") or {}).get("content")
+    return [b for b in c if isinstance(b, dict)] if isinstance(c, list) else []
+
+
+def _is_user_prompt(d):
+    """A user entry whose content is not only tool_result blocks."""
+    if d.get("type") != "user":
+        return False
+    c = (d.get("message") or {}).get("content")
+    if isinstance(c, str):
+        return True
+    return isinstance(c, list) and not (c and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in c))
+
+
+def delegation_cost(session, run_id: str, local_rows=None) -> dict:
+    """Claude turns around one `le run`: from the user prompt before the call to the next user prompt.
+
+    turns_before_call counts API responses from that prompt up to and including the one that called le run;
+    turns_after_report those after the report (the line `run: <id>`) until the next prompt. None when the run
+    is not in the session. local_rows: metrics rows (default: metrics file), summed by run_id.
+    """
+    es = _entries(session)
+    res = next((i for i, d in enumerate(es) if d.get("type") == "user" and not _is_user_prompt(d)
+                and run_id in json.dumps(_blocks(d))), None)
+    if local_rows is None:
+        local_rows = metrics.load(metrics.metrics_path() or "")
+    local = sum((r.get("prompt_tokens") or 0) + (r.get("completion_tokens") or 0)
+                for r in local_rows if r.get("run_id") == run_id)
+    if res is None:
+        return {"turns_before_call": None, "turns_after_report": None, "claude_tokens": 0, "local_tokens": local}
+    tids = {b.get("tool_use_id") for b in _blocks(es[res]) if run_id in json.dumps(b)}
+    call = next((i for i in range(res, -1, -1) if es[i].get("type") == "assistant"
+                 and any(b.get("type") == "tool_use" and b.get("id") in tids for b in _blocks(es[i]))), res)
+    start = next((i for i in range(call, -1, -1) if _is_user_prompt(es[i])), 0)
+    end = next((i for i in range(res + 1, len(es)) if _is_user_prompt(es[i])), len(es))
+
+    def ids(a, b):
+        seen = []
+        for d in es[a:b]:
+            mid = (d.get("message") or {}).get("id")
+            if d.get("type") == "assistant" and mid and mid not in seen:
+                seen.append(mid)
+        return seen
+
+    before, after = ids(start, call + 1), [m for m in ids(res + 1, end) if m not in ids(start, call + 1)]
+    window = [json.dumps(d) for d in es[start:end]]
+    return {"turns_before_call": len(before), "turns_after_report": len(after),
+            "claude_tokens": parse_transcript(window).total, "local_tokens": local}
 
 
 def main(argv=None):
