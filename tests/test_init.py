@@ -163,8 +163,8 @@ class InitTest(unittest.TestCase):
 
     def test_global_with_fake_install_module(self):
         fake = types.ModuleType("local_executor.install")
-        fake.install = lambda: "installed 2 files"
-        self.assertIn("installed 2 files", self._global(fake))
+        fake.install = lambda: ["/a/x", "/b/y"]
+        self.assertIn("install: /a/x, /b/y", self._global(fake))
 
     def test_global_reports_started_server(self):
         res = [("llama-server", True, "x"), ("model file", True, "x"), ("server", False, "x")]

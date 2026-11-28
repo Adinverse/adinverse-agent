@@ -51,6 +51,20 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(t.count("<!-- adin:end -->"), 1)
         self.assertTrue(t.startswith("my rules\n"))
 
+    def test_unbalanced_markers_left_untouched(self):
+        (self.home / ".codex").mkdir()
+        f = self.home / ".codex" / "AGENTS.md"
+        for text in ("a\n<!-- adin:start -->\nmine\n", "<!-- adin:start -->\nx\n<!-- adin:end -->\nmid\n<!-- adin:start -->\ny\n<!-- adin:end -->\n"):
+            f.write_text(text)
+            out = install.install(self.home)
+            self.assertEqual(f.read_text(), text)
+            self.assertNotIn(str(f), out)
+
+    def test_default_home_resolved_at_call(self):
+        with mock.patch.object(Path, "home", return_value=self.home):
+            (self.home / ".gemini").mkdir()
+            self.assertIn(str(self.home / ".gemini" / "GEMINI.md"), install.install())
+
     def test_gemini_block(self):
         (self.home / ".gemini").mkdir()
         install.install(self.home)
