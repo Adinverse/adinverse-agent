@@ -519,7 +519,7 @@ def main(argv=None) -> int:
         up = client.health()
         print("running" if up else "not running")
         return 0 if up else 1
-    print("usage: server.sh [start|stop|status]", file=sys.stderr)
+    print("usage: adin server [start|stop|status]", file=sys.stderr)
     return 2
 
 

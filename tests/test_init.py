@@ -82,6 +82,22 @@ class InitTest(unittest.TestCase):
             out = init.init_repo(self.repo, learn_docs=True, learn_fn=lambda r: init.learn(r, ask=down))
         self.assertIn("learn skipped: server down", out)
 
+    def test_learn_takes_the_gpu_lock_and_reports_codes(self):
+        from adinverse_agent import server
+        seen = {}
+        with mock.patch.object(init.server, "ensure_up"):
+            init.init_repo(self.repo, learn_docs=True, learn_fn=lambda r: seen.setdefault("locked", server._locked()) and [])
+        self.assertTrue(seen["locked"])
+        status = {}
+        with mock.patch.object(init.server, "ensure_up", side_effect=client.ServerDown("off")):
+            out = init.init_repo(self.repo, learn_docs=True, learn_fn=lambda r: [], status=status)
+        self.assertIn("learn skipped: server down — do it yourself", out)
+        self.assertEqual(status["code"], 2)
+        with mock.patch.object(init.server, "gpu_lock", side_effect=server.Busy("busy")):
+            out = init.init_repo(self.repo, learn_docs=True, learn_fn=lambda r: [], status=status)
+        self.assertIn("learn skipped: GPU busy", out)
+        self.assertEqual(status["code"], 5)
+
     def test_learn_autostarts_server(self):
         (self.repo / "CLAUDE.md").write_text("rules")
         with mock.patch.object(init.server, "ensure_up") as up:

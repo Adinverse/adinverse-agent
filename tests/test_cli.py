@@ -385,6 +385,48 @@ class TestOther(CliCase):
         row = metrics.load(str(self.home / "metrics.jsonl"))[-1]
         self.assertEqual((row["run_outcome"], row["started"]), ("interrupted", False))
 
+    def test_ported_commands_server_down_exit_2(self):
+        env = {**self.env, "ADIN_URL": "http://127.0.0.1:9/v1/chat/completions"}
+        (self.plain / "t.md").write_text("ticket\n")
+        for args in (("explore", "where is total?", "--repo", str(self.repo)),
+                     ("triage", str(self.plain / "t.md"), "--repo", str(self.repo)),
+                     ("digest", "--cmd", "false", "--repo", str(self.repo))):
+            r = self.adin(*args, env=env)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertEqual(r.stdout.strip().splitlines(), [f"adin {args[0]}: server down — do it yourself"])
+            self.assertNotIn("server.sh", r.stdout + r.stderr)
+
+    def test_ported_commands_busy_exit_5(self):
+        holder = subprocess.Popen(
+            [sys.executable, "-c", "import time\nfrom adinverse_agent import server\n"
+             "with server.gpu_lock(5):\n print('held', flush=True); time.sleep(20)"],
+            stdout=subprocess.PIPE, text=True, env=self.env, cwd=ROOT)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        env = {**self.env, "ADIN_DELEGATE_WAIT": "1"}
+        r = self.adin("explore", "where is total?", "--repo", str(self.repo), env=env)
+        self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+        self.assertIn("queued behind", r.stderr)
+        self.assertIn("adin explore: GPU busy", r.stdout)
+
+    def test_ported_commands_skip_the_lock_without_model_work(self):
+        env = {**self.env, "ADIN_URL": "http://127.0.0.1:9/v1/chat/completions"}
+        self.assertEqual(self.adin("explore", "--help", env=env).returncode, 0)
+        r = self.adin("digest", "--no-model", "--cmd", "true", "--repo", str(self.repo), env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_delegate_holds_lock_and_touches(self):
+        from unittest import mock
+        seen = {}
+        fake = type("M", (), {"main": staticmethod(lambda rest: seen.setdefault("locked", cli.server._locked()) and 0)})
+        with mock.patch.dict(os.environ, {"ADIN_HOME": str(self.home)}), \
+                mock.patch.object(cli.server, "ensure_up") as up, mock.patch.object(cli.server, "touch") as touch, \
+                mock.patch("importlib.import_module", return_value=fake):
+            self.assertEqual(cli._delegate("explore", ["q", "--repo", "."]), 0)
+        self.assertTrue(seen["locked"])
+        up.assert_called_once()
+        touch.assert_called()
+
     def test_triage_preset_from_any_cwd(self):
         r = self.adin("triage", "--preset", "bukumed", "--repo", str(self.repo), cwd=self.plain)
         self.assertEqual(r.returncode, 0, r.stderr)

@@ -322,7 +322,7 @@ def main(argv=None) -> int:
         if ans is None:
             return finish(1, "loop" if loops else "failed", "failed: model reasoning looped twice")
     except (urllib.error.URLError, ConnectionError) as e:
-        print(f"model server unreachable: {e} — start server.sh", file=sys.stderr)
+        print(f"model server unreachable: {e} — do it yourself", file=sys.stderr)
         return finish(2, "failed")
 
     if ans.get("status") == "need_info":

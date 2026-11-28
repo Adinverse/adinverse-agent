@@ -19,6 +19,7 @@ from .events import EventWriter
 CMD = "adin"
 DELEGATES = {"triage": "adinverse_agent.triage", "digest": "adinverse_agent.digest", "explore": "adinverse_agent.explore"}
 DEFAULT_STEPS, DEFAULT_TIMEOUT_S, DEFAULT_WAIT_S = 30, 1200, 1800
+DELEGATE_WAIT_S = 600  # triage/digest/explore/init --learn: short GPU wait (ADIN_DELEGATE_WAIT overrides)
 UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 METRIC_OUTCOME = {"green": "green", "red": "failed", "ask": "need_info", "server_down": "failed"}
 
@@ -324,12 +325,13 @@ def cmd_init(a) -> int:
     if a.global_:
         print(init.init_global())
         return 0
+    status = {}
     try:
-        print(init.init_repo(Path(a.repo).expanduser().resolve(), learn_docs=a.learn, preset=a.preset))
+        print(init.init_repo(Path(a.repo).expanduser().resolve(), learn_docs=a.learn, preset=a.preset, status=status))
     except init.NotGitRepo as e:
         print(e)
         return 4
-    return 0
+    return status.get("code", 0)
 
 
 def cmd_visualize(a) -> int:
@@ -348,7 +350,30 @@ def _stub(name: str) -> int:
     return 4
 
 
-def _delegate(name: str, rest: list) -> int:
+_TRIAGE_VALUE_OPTS = {"--repo", "--preset", "--jobs"}
+
+
+def _needs_model(name: str, rest: list) -> bool:
+    """False for calls that never reach the model: --help, `digest --no-model`, `triage --preset` without tickets."""
+    head = rest[:rest.index("--")] if "--" in rest else rest
+    if any(x in ("-h", "--help") for x in head):
+        return False
+    if name == "digest":
+        return "--no-model" not in head
+    if name == "triage":
+        skip = False
+        for tok in rest:
+            if skip:
+                skip = False
+            elif tok in _TRIAGE_VALUE_OPTS:
+                skip = True
+            elif tok == "-" or not tok.startswith("-"):
+                return True  # a ticket
+        return False
+    return True
+
+
+def _call_delegate(name: str, rest: list) -> int:
     import importlib
     mod = importlib.import_module(DELEGATES[name])
     old = sys.argv
@@ -360,6 +385,28 @@ def _delegate(name: str, rest: list) -> int:
     finally:
         sys.argv = old
     return rc if isinstance(rc, int) else (0 if rc is None else 1)
+
+
+def _delegate(name: str, rest: list) -> int:
+    """triage/digest/explore under the v2 lifecycle: the GPU lock (short wait, queued notice), autostart, touch."""
+    if not _needs_model(name, rest):
+        return _call_delegate(name, rest)
+    try:
+        wait = parse_duration(paths.env("DELEGATE_WAIT", str(DELEGATE_WAIT_S)))
+    except ValueError:
+        wait = DELEGATE_WAIT_S
+    try:
+        with server.gpu_lock(wait, on_wait=lambda: _say(
+                f"{CMD}: queued behind {server.queued() + 1} run(s), waiting up to {wait}s"), run_id=name):
+            server.ensure_up()
+            server.touch()
+            return _call_delegate(name, rest)
+    except server.Busy:
+        print(f"{CMD} {name}: GPU busy for {wait}s — do it yourself or retry later")
+        return 5
+    except ServerDown:
+        print(f"{CMD} {name}: server down — do it yourself")
+        return 2
 
 
 def _on_sigterm(signum, frame):
