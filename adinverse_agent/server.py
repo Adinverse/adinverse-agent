@@ -165,7 +165,7 @@ def _holder_file() -> Path:
 def _write_holder(pid: int, run_id: str) -> None:
     try:
         tmp = _holder_file().with_suffix(".tmp")
-        tmp.write_text(json.dumps({"pid": pid, "run_id": run_id, "since": time.time()}))
+        tmp.write_text(json.dumps({"pid": pid, "run_id": run_id, "since": time.time(), "start": _start_time(pid)}))
         os.replace(tmp, _holder_file())
     except OSError:
         pass
@@ -177,6 +177,30 @@ def _clear_holder(pid: int) -> None:
             _holder_file().unlink(missing_ok=True)
     except (OSError, ValueError, AttributeError):
         pass
+
+
+def _start_time(pid: int) -> str | None:
+    """Process start time (field 22 of /proc/<pid>/stat, clock ticks since boot): tells a pid from a reused one."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def _is_adin_job(pid: int) -> bool:
+    """argv has an element ending in /adin (or adinverse_agent) plus `run` or `bench`. A bare "adin" substring is
+    not enough: the home directory is /home/adin."""
+    try:
+        argv = [a.decode(errors="replace") for a in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if a]
+    except OSError:
+        return False
+    return (any(a.endswith("/adin") or a.endswith("adinverse_agent") for a in argv[1:])
+            and any(a in ("run", "bench") for a in argv[1:]))
+
+
+def _verified(h: dict) -> bool:
+    pid = int(h["pid"])
+    return bool(h.get("start")) and _start_time(pid) == h["start"] and _is_adin_job(pid)
 
 
 def holder() -> dict | None:
@@ -376,33 +400,61 @@ def stop_now(wait_s: float = 15.0) -> bool:
     return bool(pid)
 
 
-def stop_on_demand(force: bool = False, wait_s: float = 15.0) -> tuple[int, str]:
-    """`adin stop [--force]`: (exit code, message). Refuses (5) while a run holds the GPU lock unless forced;
-    forced, the run gets SIGTERM first so it restores its files, then the server is stopped."""
-    running = bool(_server_pid()) or client.health()
-    if not running:
+def _what(h: dict | None) -> str:
+    if not h:
+        return "a run is using the model (unknown holder)"
+    if h.get("run_id") == "bench":
+        return f"a benchmark is running ({_elapsed(h.get('since', time.time()))})"
+    return f"a run is using the model (run {h.get('run_id') or '?'}, {_elapsed(h.get('since', time.time()))})"
+
+
+def _stop_under_lock(wait_s: float, lock_wait: float) -> bool:
+    """Stop the server while holding the GPU lock; False when the lock could not be had."""
+    try:
+        with gpu_lock(lock_wait):
+            stop_now(wait_s)
+        return True
+    except Busy:
+        return False
+
+
+def stop_on_demand(force: bool = False, wait_s: float | None = None, lock_wait: float = 2.0) -> tuple[int, str]:
+    """`adin stop [--force]`: (exit code, message). The server is only stopped while holding the GPU lock, so no
+    run can start using it in between. Locked (even with no or an unverifiable holder) = busy, exit 5, unless
+    forced and the holder is verified as an adin run/bench: it gets SIGTERM (it restores its files), and once it
+    is gone the lock is taken (a queued waiter may win it first) and the server is stopped."""
+    if wait_s is None:
+        wait_s = float(paths.env("STOP_WAIT", "15"))
+    if not (_server_pid() or client.health()):
         return 0, "adin: server not running"
+    q = queued()
+    qnote = f" ({q} more queued)" if q else ""
     h = holder() if _locked() else None
-    if h and not force:
-        return 5, (f"adin: a run is using the model (run {h.get('run_id') or '?'}, {_elapsed(h.get('since', time.time()))}); "
-                   "use --force to stop it anyway")
-    note = ""
-    if h:
-        pid = int(h["pid"])
-        if _cmdline_has(pid, b"adin"):
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
-            if _wait_gone(pid, wait_s):
-                note = f"stopped run {h.get('run_id') or '?'} (files restored) and the server"
-            else:
-                note = (f"asked run {h.get('run_id') or '?'} to stop but it is still restoring (pid {pid}) "
-                        "-- check its files; the server is stopped")
-        else:
-            note = f"lock holder pid {pid} is not an adin run, left alone; stopped the server"
-    stop_now(wait_s)
-    return 0, "adin: " + (note or "server stopped")
+    if not force or h is None:
+        if _stop_under_lock(wait_s, 0):
+            return 0, "adin: server stopped" + qnote
+        h = holder()
+        hint = "use --force to stop it anyway" if not force else "the holder cannot be verified, so it was not signalled"
+        return 5, f"adin: {_what(h)}; {hint}{qnote}"
+    pid, rid = int(h["pid"]), h.get("run_id") or "?"
+    if not _verified(h):
+        return 5, f"adin: lock holder pid {pid} is not a verified adin run/bench; left alone, server not stopped{qnote}"
+    if holder() != h:  # changed between the read and the signal
+        return 5, f"adin: the lock holder changed meanwhile; nothing signalled, run adin stop --force again{qnote}"
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+    if not _wait_gone(pid, wait_s):
+        return 5, (f"adin: run {rid} (pid {pid}) did not exit within {int(wait_s)}s; it may still be restoring its "
+                   f"files; the server was NOT stopped{qnote}")
+    if queued():
+        time.sleep(0.5)  # let a waiter that was already polling take the lock first
+    if not _stop_under_lock(wait_s, lock_wait):
+        return 5, (f"adin: run {rid} exited, but a queued run took over; server left running -- run adin stop again "
+                   f"({queued()} queued)")
+    what = "benchmark" if rid == "bench" else f"run {rid}"
+    return 0, f"adin: {what} exited -- check its report; the server is stopped" + qnote
 
 
 def _server_alive() -> bool:
@@ -439,8 +491,9 @@ def main(argv=None) -> int:
         print(f"ready on {client.URL}")
         return 0
     if cmd[0] == "stop":
-        print("stopped" if stop() else "not running")
-        return 0
+        code, msg = stop_on_demand("--force" in cmd[1:])
+        print(msg)
+        return code
     if cmd[0] == "status":
         up = client.health()
         print("running" if up else "not running")
