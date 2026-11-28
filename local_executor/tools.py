@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import time
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -93,6 +94,11 @@ def protected_from_check(check: str, repo: Path) -> set:
         for cand in (tok, tok.split("=", 1)[1] if "=" in tok else None):
             if not cand:
                 continue
+            node = cand.split("::", 1)[0].split("[", 1)[0]  # pytest node ids: tests/test_x.py::test_a[1]
+            if node and node != cand:
+                add(os.path.join(root, node) if not os.path.isabs(node) else node)
+            _add_module(root, cand, add)
+            _add_go_tests(root, cand, add)
             full = cand if os.path.isabs(cand) else os.path.join(root, cand)
             if any(c in cand for c in "*?["):
                 rel = os.path.relpath(os.path.normpath(full), root)
@@ -102,6 +108,36 @@ def protected_from_check(check: str, repo: Path) -> set:
             else:
                 add(full)
     return out
+
+
+_MODULE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\Z")
+
+
+def _add_module(root: str, cand: str, add) -> None:
+    """`python -m unittest tests.test_x.TestA` / `pytest tests.test_x`: the longest dotted prefix that is a test
+    .py file in the repo (only test files: `python -m mypkg.cli` must not freeze the code)."""
+    if not _MODULE.match(cand):
+        return
+    parts = cand.split(".")
+    for k in range(len(parts), 0, -1):
+        rel = "/".join(parts[:k]) + ".py"
+        if is_test_path(rel) and os.path.isfile(os.path.join(root, rel)):
+            add(os.path.join(root, rel))
+            return
+
+
+def _add_go_tests(root: str, cand: str, add) -> None:
+    """`go test ./pkg/...` protects every *_test.go under pkg; a directory token, the *_test.go files in it."""
+    recursive = cand == "..." or cand.endswith("/...")
+    base = (cand[:-3].rstrip("/") or ".") if recursive else cand
+    full = os.path.realpath(base if os.path.isabs(base) else os.path.join(root, base))
+    if not (full == root or full.startswith(root + os.sep)) or not os.path.isdir(full):
+        return
+    for d, dirs, files in os.walk(full):
+        dirs[:] = [x for x in dirs if x not in _GLOB_SKIP and x != "vendor"] if recursive else []
+        for f in files:
+            if f.endswith("_test.go"):
+                add(os.path.join(d, f))
 
 
 _TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs", "e2e"}
@@ -156,10 +192,18 @@ def _glob_repo(root: str, pat: str) -> List[str]:
 
 
 def _write(path: Path, data: bytes, mode: Optional[int] = None) -> None:
+    """Write, then set mtime to max(now, previous + 1 s): caches keyed on whole-second mtime + size (CPython
+    .pyc, make) always see the change, even for same-size writes within one second."""
+    try:
+        prev = os.stat(path).st_mtime_ns
+    except OSError:
+        prev = 0
     with open(path, "wb") as fh:
         fh.write(data)
     if mode is not None:
         os.chmod(path, mode)
+    new = max(time.time_ns(), prev + 1_000_000_000)
+    os.utime(path, ns=(new, new))
 
 
 class Workspace:
@@ -384,7 +428,11 @@ class Workspace:
             snap = self._snaps[key]
             p = self.root / key
             before = snap[0].decode("utf-8", errors="replace") if snap else ""
-            after = p.read_bytes().decode("utf-8", errors="replace") if p.exists() else ""
+            try:
+                after = p.read_bytes().decode("utf-8", errors="replace") if p.exists() else ""
+            except OSError as e:  # the check made it a directory or unreadable: note it, keep the rest
+                out.append(f"# {key}: unreadable ({type(e).__name__}), not diffed\n")
+                continue
             out += difflib.unified_diff(before.splitlines(keepends=True), after.splitlines(keepends=True),
                                         f"a/{key}" if snap else "/dev/null",
                                         f"b/{key}" if p.exists() else "/dev/null")
@@ -456,7 +504,10 @@ class Workspace:
         files = {}
         for key in self._snaps:
             p = self.root / key
-            files[key] = (p.read_bytes(), os.stat(p).st_mode & 0o7777) if p.exists() else None
+            try:
+                files[key] = (p.read_bytes(), os.stat(p).st_mode & 0o7777) if p.exists() else None
+            except OSError:
+                pass  # unreadable now (e.g. a directory): a rollback puts it back to its first-touch snapshot
         return {"files": files, "dirs": list(self._dirs)}
 
     def rollback(self, cp: dict) -> None:

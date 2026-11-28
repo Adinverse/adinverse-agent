@@ -272,12 +272,55 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(self.calc(), BROKEN)
 
     def test_check_timeout(self):
+        # Baseline is fast; the model's create makes the next check hang, and that check is killed at the deadline.
+        slow = {"action": "create", "args": {"path": "slow.flag", "content": "1\n"}, "note": "trigger"}
+        rec = Recorder()
         t0 = time.monotonic()
-        res = agent.run(self.cfg(check="sleep 30", timeout_s=2), ask=Fake([READ, CHECK, DONE]))
-        self.assertLess(time.monotonic() - t0, 5)
+        res = agent.run(self.cfg(check="if [ -f slow.flag ]; then sleep 30; fi; python3 check.py", timeout_s=3),
+                        ask=Fake([slow, CHECK, DONE]), events=rec)
+        self.assertLess(time.monotonic() - t0, 6)
         self.assertEqual(res.outcome, "red")
         self.assertEqual(res.exit_code, 1)
+        self.assertEqual(res.checks, 1)
+        self.assertIn("check timed out", res.check_summary)
+        self.assertFalse((self.repo / "slow.flag").exists())
+        self.assertFalse([d for t, d in rec.events if t == "baseline"][0]["green"])
+
+    def test_model_call_past_deadline_is_aborted(self):
+        clock = [0.0]
+
+        def slow_stream(system, user, schema, max_tokens=4096, temperature=0.0, on_delta=None):
+            fake.calls.append({"schema": schema})
+            clock[0] += 100  # the stream runs past the deadline
+            on_delta('{"action": "read"')
+            raise AssertionError("the agent must abort the stream at the deadline")
+        fake = Fake([])
+        res = agent.run(self.cfg(timeout_s=50), ask=slow_stream, now=lambda: clock[0])
+        self.assertEqual(res.outcome, "red")
         self.assertIn("timed out", res.check_summary)
+        self.assertEqual(len(fake.calls), 1)  # no distil past the deadline
+
+    def test_no_distil_past_deadline(self):
+        clock = [0.0]
+        real_save = memory.save_example
+
+        def save_late(*a, **kw):  # the deadline passes after the run settled green, before the distil call
+            clock[0] += 100
+            return real_save(*a, **kw)
+        fake = Fake([GREEN_EDIT, CHECK, DONE, {"lessons": ["x y z"], "stale": []}])
+        with mock.patch.object(agent.memory, "save_example", save_late):
+            res = agent.run(self.cfg(timeout_s=50), ask=fake, now=lambda: clock[0])
+        self.assertEqual(res.outcome, "green")
+        self.assertEqual(len(fake.calls), 3)
+
+    def test_stream_event_failure_is_not_server_down(self):
+        class Broken(Recorder):
+            def emit(self, type, **data):
+                if type == "stream":
+                    raise OSError("disk full")
+                super().emit(type, **data)
+        res = agent.run(self.cfg(), ask=Fake([GREEN_EDIT, CHECK, DONE]), events=Broken())
+        self.assertEqual(res.outcome, "green")
 
     def test_run_timeout_between_steps(self):
         clock = [0.0]
@@ -401,6 +444,41 @@ class AgentTest(unittest.TestCase):
         read = next(d for t, d in rec.events if t == "result" and d["action"] == "read")
         self.assertIn("return a - b", read["detail"])
         self.assertLessEqual(len(read["detail"]), 2000)
+
+    # ---------------------------------------------------------------- hostile checks and late interrupts
+
+    def test_check_turning_touched_file_into_dir_still_restores(self):
+        other = {"action": "edit", "args": {"path": "calc_test.py", "old_str": "X = 1", "new_str": "X = 2"},
+                 "note": "helper"}
+        a = {"action": "edit", "args": {"path": "calc.py", "old_str": "return a - b", "new_str": "return abs(a - b)"},
+             "note": "A"}
+        # $f hides the file name from protected_from_check; the check swaps the edited helper for a directory
+        check = "f=calc_test; grep -q 'X = 2' $f.py 2>/dev/null && rm $f.py && mkdir $f.py; python3 check.py"
+        rec = Recorder()
+        res = agent.run(self.cfg(check=check, steps=3), ask=Fake([other, a, CHECK]), events=rec)
+        self.assertEqual(res.outcome, "red")
+        self.assertEqual(self.calc(), BROKEN)
+        self.assertEqual(res.unrestored, ["calc_test.py"])
+        self.assertEqual(rec.events[-1][0], "run_end")
+
+    def test_interrupt_during_distil_keeps_green(self):
+        rec = Recorder()
+        res = agent.run(self.cfg(), ask=Fake([GREEN_EDIT, CHECK, DONE, KeyboardInterrupt()]), events=rec)
+        self.assertEqual(res.outcome, "green")
+        self.assertEqual(res.exit_code, 0)
+        self.assertEqual(self.calc(), FIXED)
+        self.assertEqual(rec.events[-1][0], "run_end")
+        self.assertEqual(rec.events[-1][1]["outcome"], "green")
+
+    def test_sigterm_during_distil_keeps_green(self):
+        def kill_me():
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(1)
+            return {"lessons": ["never"], "stale": []}
+        res = agent.run(self.cfg(), ask=Fake([GREEN_EDIT, CHECK, DONE, kill_me]))
+        self.assertEqual(res.outcome, "green")
+        self.assertEqual(self.calc(), FIXED)
+        self.assertFalse((self.repo / ".local-executor" / "notes.md").exists())
 
     # ---------------------------------------------------------------- LE_FAKE_SCRIPT hook (used by Task 8)
 

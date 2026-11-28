@@ -149,20 +149,32 @@ def _tail(text: str, limit: int) -> str:
     return text if len(text) <= limit else "… (head cut)\n" + text[-limit:]
 
 
-class _Deltas:
-    """Batches streamed model output into `stream` events about every 0.2 s (same thread)."""
+class _DeadlineHit(Exception):
+    """Raised from the stream callback to abort a model call that runs past the run deadline. Not an OSError or
+    ValueError, so client.ask_action lets it through unchanged."""
 
-    def __init__(self, events):
-        self.events, self.buf, self.last, self.n = events, "", time.monotonic(), 0
+
+class _Deltas:
+    """Batches streamed model output into `stream` events about every 0.2 s (same thread), and aborts the call
+    once the run deadline has passed."""
+
+    def __init__(self, events, now, deadline):
+        self.events, self.now, self.deadline = events, now, deadline
+        self.buf, self.last, self.n = "", time.monotonic(), 0
 
     def __call__(self, text: str) -> None:
         self.buf += text
+        if self.now() >= self.deadline:
+            raise _DeadlineHit()
         if time.monotonic() - self.last >= STREAM_BATCH_S:
             self.flush()
 
     def flush(self) -> None:
         if self.buf:
-            self.events.emit("stream", n=self.n, text=self.buf)
+            try:
+                self.events.emit("stream", n=self.n, text=self.buf)
+            except Exception:  # noqa: BLE001 — a watcher problem must never look like a dead model server
+                pass
         self.buf, self.last = "", time.monotonic()
 
 
@@ -187,7 +199,7 @@ class _Run:
         self.last_green = self.edited_since_check = self.explored = False
         self.best_score, self.checkpoint = math.inf, self.ws.checkpoint()
         self.last_check, self.same_sig, self.same_count = "", None, 0
-        self.deltas = _Deltas(events)
+        self.deltas = _Deltas(events, now, self.deadline)
         self.signalled = False
         self.system = ""
 
@@ -386,6 +398,11 @@ class _Run:
             except ServerDown as e:
                 self.outcome, self.run_note = "server_down", f"model server down: {str(e)[:200]}"
                 break
+            except _DeadlineHit:
+                self.steps = n
+                self.outcome = "red"
+                self.run_note = f"run timed out after {self.cfg.timeout_s}s (--timeout), model call aborted"
+                break
             self.steps = n
             if isinstance(got, str):
                 self.ctx.add(Step(n, "invalid", {}, got, f"failed step: {got[:60]}"))
@@ -415,16 +432,23 @@ class _Run:
     # ---- the end -------------------------------------------------------------------------------------------
 
     def settle(self, restore: bool):
-        """Diff and file stats first, then restore unless green or kept. Never raises on a partial restore."""
-        self.diff = self.ws.diff()
-        self.files = _diff_stats(self.diff)
+        """Diff and file stats (best effort), then restore unless green or kept. The restore runs even when the
+        diff fails, and a partial restore is reported in `unrestored`, never raised."""
+        self.diff, self.files, self.unrestored = "", [], []
         self.test_edits = [k for k in self.ws.touched() if is_test_path(k)]
-        self.unrestored = []
-        if restore:
-            try:
-                self.ws.restore()
-            except RestoreIncomplete as e:
-                self.unrestored = e.paths
+        try:
+            self.diff = self.ws.diff()
+            self.files = _diff_stats(self.diff)
+        except Exception as e:  # noqa: BLE001 — a diff problem must not keep the files edited
+            self.diff = f"# diff unavailable: {type(e).__name__}: {e}\n"
+        finally:
+            if restore:
+                try:
+                    self.ws.restore()
+                except RestoreIncomplete as e:
+                    self.unrestored = e.paths
+                except Exception as e:  # noqa: BLE001
+                    self.unrestored = self.ws.touched() or [f"? ({type(e).__name__}: {e})"]
 
     def distil(self, log: List[str]) -> int:
         """One extra model call for lessons; any failure is swallowed (never changes the outcome)."""
@@ -477,6 +501,10 @@ def run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWr
             finished = True
         except KeyboardInterrupt:
             interrupted = True
+        except (OSError, RestoreIncomplete) as e:  # e.g. the check broke a touched path mid-run: end red
+            if r is None:
+                raise
+            r.outcome, r.run_note, finished = "red", f"run aborted: {type(e).__name__}: {e}"[:300], True
         finally:
             # From here on a signal only sets a flag: a second Ctrl-C must not cut the restore short.
             if old is not None and r is not None:
@@ -484,29 +512,34 @@ def run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWr
             if r is not None:
                 r.settle(restore=interrupted or not finished or (r.outcome != "green" and not cfg.keep))
                 if not finished and not interrupted:  # a crash: the files are back; say so, then propagate
-                    events.emit("run_end", outcome="error", exit_code=1, steps=r.steps, checks=r.checks,
-                                seconds=round(now() - r.t0, 2), local_tokens=sum(r.usage[:2]), lessons=0,
-                                example_saved=False, unrestored=r.unrestored)
+                    try:
+                        events.emit("run_end", outcome="error", exit_code=1, steps=r.steps, checks=r.checks,
+                                    seconds=round(now() - r.t0, 2), local_tokens=sum(r.usage[:2]), lessons=0,
+                                    example_saved=False, unrestored=r.unrestored)
+                    except Exception:  # noqa: BLE001 — never mask the original error
+                        pass
         if r is None:  # interrupted before anything was touched
             raise KeyboardInterrupt("le run interrupted before it started")
-        interrupted = interrupted or r.signalled
+        # A signal after settle only skips the extras: the outcome is known and the files are already as reported.
+        late = r.signalled
         log = list(cfg.resume_log or []) + [s.compact for s in r.ctx.steps]
         example_saved, lessons = False, 0
-        if not interrupted and r.outcome == "green":
+        if not interrupted and not late and r.outcome == "green":
             try:
                 memory.save_example(r.repo, cfg.goal, [f for f, *_ in r.files], r.diff)
                 example_saved = True
             except OSError:
                 pass
-        if not interrupted and r.outcome in ("green", "red"):
+        if not interrupted and not late and r.outcome in ("green", "red") and now() < r.deadline:
             if old is not None:
                 _install_handlers(_raise_interrupt)
             try:
                 lessons = r.distil(log)
             except KeyboardInterrupt:
-                interrupted = True
-            if old is not None:
-                _install_handlers(lambda s, f: setattr(r, "signalled", True))
+                lessons = 0  # skip the lessons; the result stands
+            finally:
+                if old is not None:
+                    _install_handlers(lambda s, f: setattr(r, "signalled", True))
         outcome = "interrupted" if interrupted else r.outcome
         exit_code = 130 if interrupted else EXIT[r.outcome]
         seconds = round(now() - r.t0, 2)
@@ -518,7 +551,8 @@ def run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWr
             for s, h in old.items():
                 signal.signal(s, h)
     if interrupted:
-        raise KeyboardInterrupt("le run interrupted; touched files restored")
+        raise KeyboardInterrupt("le run interrupted; touched files restored" + (
+            f" except {', '.join(r.unrestored)}" if r.unrestored else ""))
     check_summary = r.last_check
     if r.run_note:
         check_summary = f"{r.run_note}; last check: {r.last_check}" if r.last_check else r.run_note

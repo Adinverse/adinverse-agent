@@ -472,6 +472,69 @@ class ProtectWideTest(RepoCase):
         self.assertNotIn("other line", out)
 
 
+class ProtectCheckFormsTest(RepoCase):
+    """Task 6 review: targeted check forms must protect the test file they run."""
+
+    def test_pytest_node_ids(self):
+        self.write("tests/test_x.py", "def test_foo(): pass\n")
+        self.assertEqual(tools.protected_from_check("pytest tests/test_x.py::test_foo", self.repo),
+                         {"tests/test_x.py"})
+        self.assertEqual(tools.protected_from_check("pytest 'tests/test_x.py::TestA::test_b[1-2]'", self.repo),
+                         {"tests/test_x.py"})
+        self.assertEqual(tools.protected_from_check("pytest tests/test_x.py[param]", self.repo), {"tests/test_x.py"})
+
+    def test_dotted_modules(self):
+        self.write("tests/__init__.py", "")
+        self.write("tests/test_x.py", "x\n")
+        self.write("test_top.py", "x\n")
+        for cmd in ("python -m unittest tests.test_x", "python3 -m unittest tests.test_x.TestA.test_b",
+                    "python -m pytest tests.test_x", "pytest tests.test_x"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(tools.protected_from_check(cmd, self.repo), {"tests/test_x.py"})
+        self.assertEqual(tools.protected_from_check("python -m unittest test_top", self.repo), {"test_top.py"})
+        # module names that are not repo files stay unprotected
+        self.assertEqual(tools.protected_from_check("python -m unittest discover -s tests", self.repo), {"tests"})
+
+    def test_go_package_patterns(self):
+        self.write("pkg/a.go", "package pkg\n")
+        self.write("pkg/a_test.go", "package pkg\n")
+        self.write("pkg/sub/b_test.go", "package sub\n")
+        self.write("other/c_test.go", "package other\n")
+        self.assertEqual(tools.protected_from_check("go test ./pkg/...", self.repo),
+                         {"pkg/a_test.go", "pkg/sub/b_test.go"})
+        self.assertEqual(tools.protected_from_check("go test ./pkg", self.repo), {"pkg/a_test.go"})
+        self.assertEqual(tools.protected_from_check("go test ./...", self.repo),
+                         {"pkg/a_test.go", "pkg/sub/b_test.go", "other/c_test.go"})
+
+
+class WriteMtimeTest(RepoCase):
+    def test_same_size_writes_always_bump_mtime(self):
+        ws = self.ws()
+        ws.edit("a.py", "return 1", "return 2")
+        m1 = os.stat(self.repo / "a.py").st_mtime_ns
+        ws.edit("a.py", "return 2", "return 3")
+        m2 = os.stat(self.repo / "a.py").st_mtime_ns
+        self.assertGreaterEqual(m2 - m1, 1_000_000_000)  # whole-second caches (CPython .pyc, make) see it
+        ws.restore()
+        self.assertGreater(os.stat(self.repo / "a.py").st_mtime_ns, m2)
+
+
+class TolerantSnapshotTest(RepoCase):
+    def test_diff_and_checkpoint_skip_a_path_turned_into_a_dir(self):
+        self.write("b.py", "B\n")
+        ws = self.ws()
+        ws.edit("a.py", "return 1", "return 2")
+        ws.edit("b.py", "B", "C")
+        (self.repo / "b.py").unlink()
+        (self.repo / "b.py").mkdir()
+        diff = ws.diff()
+        self.assertIn("+    return 2", diff)
+        self.assertIn("b.py: unreadable", diff)
+        cp = ws.checkpoint()
+        self.assertIn("a.py", cp["files"])
+        self.assertNotIn("b.py", cp["files"])
+
+
 class ReadTest(RepoCase):
     def test_binary_and_huge_files(self):
         self.write("bin.dat", b"abc\x00def")
