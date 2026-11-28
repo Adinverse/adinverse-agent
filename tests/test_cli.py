@@ -359,10 +359,6 @@ class TestOther(CliCase):
         self.assertIn("not running", r.stdout)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestStop(CliCase):
     """`adin stop`: a dummy child whose cmdline says llama-server stands in for the server (never port 8090)."""
 
@@ -439,10 +435,111 @@ class TestStop(CliCase):
         self.assertEqual(self.adin("stop").returncode, 5)
         r = self.adin("stop", "--force")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("stopped run", r.stdout)
-        self.assertIn("files restored", r.stdout)
+        self.assertIn(" exited", r.stdout)
+        self.assertNotIn("files restored", r.stdout)
         out, err = p.communicate(timeout=30)
         self.assertEqual(p.returncode, 130, err)
         self.assertNotIn("Traceback", err)
         self.assertEqual((self.repo / "calc.py").read_text(), BROKEN)
         self.assertIsNotNone(self.dummy.wait(timeout=5))
+
+
+    def fake_job(self, kind, body, name="adin"):
+        """A script named `adin` (so argv looks like `python .../adin <kind>`) running `body` under the GPU lock."""
+        d = Path(self.tmp.name) / f"bin-{kind}-{time.monotonic_ns()}"
+        d.mkdir()
+        f = d / name
+        f.write_text(f"import sys, time, signal\nsys.path.insert(0, {str(ROOT)!r})\nfrom adinverse_agent import server\n{body}")
+        p = subprocess.Popen([sys.executable, str(f), kind], stdout=subprocess.PIPE, text=True, env=self.env, cwd=ROOT)
+        self.addCleanup(lambda: (p.poll() is None and p.kill(), p.wait(), p.stdout.close()))
+        self.assertEqual(p.stdout.readline().strip(), "held")
+        return p
+
+    HOLD = "with server.gpu_lock(5, run_id=%r):\n    print('held', flush=True)\n    time.sleep(120)\n"
+
+    def test_locked_without_holder_is_busy(self):
+        self.fake_server()
+        h = subprocess.Popen([sys.executable, "-c", "import fcntl,os,sys,time\n"
+                              f"fd=os.open({str(self.home / 'gpu.lock')!r}, os.O_CREAT|os.O_RDWR)\n"
+                              "fcntl.flock(fd, fcntl.LOCK_EX); print('held', flush=True); time.sleep(60)"],
+                             stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (h.kill(), h.wait(), h.stdout.close()))
+        self.assertEqual(h.stdout.readline().strip(), "held")
+        for args in (("stop",), ("stop", "--force")):
+            r = self.adin(*args)
+            self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+            self.assertIn("a run is using the model", r.stdout)
+            self.assertIsNone(self.dummy.poll())
+        self.assertIsNone(h.poll())
+
+    def test_force_leaves_a_non_adin_holder_alone(self):
+        self.fake_server()
+        holder = self.hold_lock()  # argv is `python -c ...`: not an adin run
+        r = self.adin("stop", "--force")
+        self.assertEqual(r.returncode, 5, r.stderr)
+        self.assertIn("not a verified adin run", r.stdout)
+        self.assertIsNone(holder.poll())
+        self.assertIsNone(self.dummy.poll())
+
+    def test_force_run_holder_exits_then_server_stops(self):
+        self.fake_server()
+        job = self.fake_job("run", self.HOLD % "r-fake")
+        r = self.adin("stop", "--force")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("run r-fake exited", r.stdout)
+        self.assertNotIn("files restored", r.stdout)
+        self.assertIsNotNone(job.wait(timeout=5))
+        self.assertIsNotNone(self.dummy.wait(timeout=5))
+
+    def test_bench_holder_message_and_force_cleans_up(self):
+        self.fake_server()
+        tmpdir = Path(self.tmp.name) / "tmpdir"
+        tmpdir.mkdir()
+        self.env["TMPDIR"] = str(tmpdir)
+        job = self.fake_job("bench", "import time as _t\nfrom adinverse_agent import bench_agent\n"
+                            "server.ensure_up = lambda: (print('held', flush=True), _t.sleep(120))\n"
+                            "sys.exit(bench_agent.main(['--repeat', '1']))\n")
+        self.assertEqual(json.loads((self.home / "gpu.holder").read_text())["run_id"], "bench")
+        r = self.adin("stop")
+        self.assertEqual(r.returncode, 5)
+        self.assertIn("a benchmark is running", r.stdout)
+        r = self.adin("stop", "--force")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(job.wait(timeout=10), 130)
+        self.assertEqual(list(tmpdir.iterdir()), [], "bench temp dir not removed")
+        self.assertFalse((self.home / "gpu.holder").exists())
+        self.assertIsNotNone(self.dummy.wait(timeout=5))
+
+    def test_force_timeout_does_not_stop_the_server(self):
+        self.fake_server()
+        job = self.fake_job("run", "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" + self.HOLD % "r-stuck")
+        env = {**self.env, "ADIN_STOP_WAIT": "1"}
+        r = self.adin("stop", "--force", env=env)
+        self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+        self.assertIn("NOT stopped", r.stdout)
+        self.assertIsNone(job.poll())
+        self.assertIsNone(self.dummy.poll())
+
+    def test_waiter_wins_the_lock_after_force(self):
+        self.fake_server()
+        job = self.fake_job("run", self.HOLD % "r-first")
+        waiter = subprocess.Popen(
+            [sys.executable, "-c", "import time\nfrom adinverse_agent import server\n"
+             "with server.gpu_lock(60, run_id='r-waiter'):\n time.sleep(60)"],
+            env=self.env, cwd=ROOT)
+        self.addCleanup(lambda: (waiter.kill(), waiter.wait()))
+        deadline = time.time() + 10
+        qf = self.home / "gpu.queue"
+        while time.time() < deadline and not (qf.is_file() and qf.read_text().split()):
+            time.sleep(0.05)
+        self.assertTrue(qf.read_text().split(), "waiter never queued")
+        r = self.adin("stop", "--force")
+        self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+        self.assertIn("queued run took over", r.stdout)
+        self.assertIsNotNone(job.wait(timeout=5))
+        self.assertIsNone(self.dummy.poll())
+        self.assertIsNone(waiter.poll())
+
+
+if __name__ == "__main__":
+    unittest.main()

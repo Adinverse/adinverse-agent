@@ -1,3 +1,4 @@
+import json
 import os
 import stat
 import subprocess
@@ -52,6 +53,22 @@ class GpuLockTest(HomeTestCase):
                 pass
         self.assertLess(time.monotonic() - t0, 1.5)
         self.assertEqual(server.queued(), 0)  # a timed-out waiter leaves the queue
+
+    def test_holder_recorded_and_removed(self):
+        hf = Path(self.tmp.name) / "gpu.holder"
+        with server.gpu_lock(1, run_id="r1"):
+            h = json.loads(hf.read_text())
+            self.assertEqual((h["pid"], h["run_id"]), (os.getpid(), "r1"))
+            self.assertEqual(h["start"], server._start_time(os.getpid()))
+            self.assertEqual(server.holder()["run_id"], "r1")
+        self.assertFalse(hf.exists())
+        self.assertIsNone(server.holder())
+
+    def test_holder_removed_on_exception(self):
+        with self.assertRaises(RuntimeError):
+            with server.gpu_lock(1, run_id="r2"):
+                raise RuntimeError
+        self.assertFalse((Path(self.tmp.name) / "gpu.holder").exists())
 
     def test_gpu_lock_acquires_free_lock_and_touches(self):
         with server.gpu_lock(wait_s=1):

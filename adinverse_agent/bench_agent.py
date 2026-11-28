@@ -12,9 +12,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -147,8 +149,13 @@ def main(argv=None) -> int:
         return 4
     rows, start_s = [], None
     tmp = tempfile.mkdtemp(prefix="adin-bench-")
+
+    def on_term(signum, frame):  # `adin stop --force`: unwind so the temp dir is removed and the lock released
+        raise KeyboardInterrupt(f"signal {signum}")
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, on_term)
     try:
-        with server.gpu_lock(1800):
+        with server.gpu_lock(1800, run_id="bench"):
             t0 = time.monotonic()
             try:
                 server.ensure_up()
@@ -162,6 +169,9 @@ def main(argv=None) -> int:
                     print(f"adin bench: {t.name} rep {rep}", file=sys.stderr, flush=True)
                     rows.append(run_one(t, rep, tmp))
                     server.touch()
+    except KeyboardInterrupt:
+        print("adin bench: interrupted", file=sys.stderr)
+        return 130
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if a.json:
