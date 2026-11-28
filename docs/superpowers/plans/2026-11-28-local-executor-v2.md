@@ -222,6 +222,44 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
 - [ ] **Step 4:** Run. Expected: PASS.
 - [ ] **Step 5:** Commit `feat: per-repo notes and example bank`.
 
+### Task 5b: Event stream
+
+**Files:**
+- Create: `local_executor/events.py`
+- Test: `tests/test_events.py`
+
+**Interfaces:**
+- Produces:
+  - `EVENT_TYPES = ("run_start", "queued", "server_starting", "baseline", "thinking", "stream", "action", "result", "edit", "check", "rollback", "ask", "run_end")`
+  - `class EventWriter(run_id: str)` with `emit(type: str, **data) -> None`.
+    - It appends one JSON line to `paths.home()/runs/<id>/events.jsonl`, with `ts` (epoch float), `type` and the data.
+    - It flushes and fsyncs every line.
+    - On `run_start` it writes `paths.home()/current` containing the run id, and on `run_end` it removes that file.
+    - It never raises. An I/O error is swallowed after one stderr warning, because watching must never break a run.
+  - `NullWriter` has the same interface and does nothing.
+  - `read_events(run_id: str) -> list[dict]`
+  - `follow(run_id: str, poll_s: float = 0.2, stop=lambda ev: ev["type"] == "run_end") -> Iterator[dict]`
+  - `latest_run_id() -> str | None`: the newest `runs/*` directory by mtime.
+  - `current_run_id() -> str | None`
+- Event data fields:
+  - `run_start`: `goal, check, repo, hints, kind, caller` (the parent process name plus cwd);
+  - `action`: `n, action, args, note, prompt_tokens, completion_tokens, ctx_tokens, seconds`;
+  - `stream`: `n, text`, the model's output deltas, batched by the agent about every 0.2 s;
+  - `result`: `n, action, ok, summary, detail` (detail ≤ 2,000 chars). For `read` the detail holds the numbered lines that were read;
+  - `edit`: `n, path, diff`;
+  - `check`: `n, green, failures, digest, seconds`;
+  - `run_end`: `outcome, exit_code, steps, checks, seconds, local_tokens, lessons, example_saved`.
+
+- [ ] **Step 1: Write failing tests**
+  - `test_emit_and_read`: emit `run_start`, then `action`, then `run_end`. `read_events` returns 3 dicts in that order, each with `ts`.
+  - `test_current_pointer`: `current_run_id()` equals the id after `run_start`, and is None after `run_end`.
+  - `test_follow_sees_appends`: a thread emits 3 events 0.1 s apart, ending with `run_end`. `follow` yields all 3 and stops.
+  - `test_io_error_never_raises`: with `LE_HOME` pointing at a read-only dir, `emit` does not raise.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run. Expected: PASS.
+- [ ] **Step 5:** Commit `feat: run event stream`.
+
 ### Task 6: The agent loop
 
 **Files:**
@@ -236,7 +274,14 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
   - `RunResult(outcome: str, exit_code: int, steps: int, checks: int, seconds: float, usage: Usage, files: list[tuple[str, int, int, bool]], check_summary: str, model_summary: str, question: str | None, log: list[str], diff: str, test_edits: list[str], keep_green: bool)`
     - `outcome` is one of `green`, `red`, `ask`, `server_down`;
     - each `files` entry is (path, added, removed, is_new).
-  - `run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic) -> RunResult`
+  - `run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWriter()) -> RunResult`.
+    - It emits the Task 5b events at each point: `run_start`, `baseline`, then per step `thinking` (before the
+      model call), `action`, `result`/`edit`/`check`/`rollback`, plus `ask` and `run_end`.
+    - The CLI (Task 8) passes `EventWriter(run_id)`, and emits `queued`/`server_starting` itself.
+    - `client.ask_action` gains `on_delta: Callable[[str], None] | None = None`, called with each streamed content
+      or reasoning delta. This change is additive. The agent batches the deltas into `stream` events.
+    - Add the test `test_events_emitted`: a green fake run emits `run_start` first and `run_end` last with
+      `outcome="green"`, and there is one `edit` event carrying a diff.
   - `ACTION_SCHEMA: dict` with:
     - `action` ∈ {list, grep, read, edit, create, check, symbols, done, ask};
     - `args` (an object);
@@ -411,6 +456,54 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
   (steps, timeout, context) so it cannot drift. `le run --kind` overrides `guess_kind`.
 - [ ] **Step 4:** Run. Expected: PASS. Run the full suite.
 - [ ] **Step 5:** Commit `feat: le capabilities — self-description with measured track record`.
+
+### Task 10c: `le visualize` — watch runs live, Claude Code style (same look as v1's `View`)
+
+**Files:**
+- Create: `local_executor/visualize.py`
+- Modify: `local_executor/cli.py` (subcommand `visualize [--last | --run ID] [--no-follow]`)
+- Test: `tests/test_visualize.py`
+
+**Interfaces:**
+- Consumes: `events.follow`, `read_events`, `current_run_id`, `latest_run_id`; `server.queued()`.
+- Produces:
+  - `render_event(ev: dict, color: bool, width: int) -> str`, with no trailing status line;
+  - `status_line(state: dict, color: bool) -> str`;
+  - `watch(run_id: str | None, follow: bool, out=sys.stdout) -> int`.
+    - With no run id and `follow`, it waits for `current` to appear, renders that run, and goes back to waiting (Ctrl-C exits 0).
+- Rendering: reuse v1's visual language from `exec_edit.View` (`local_executor/exec_edit.py`, Claude Code-style, already
+  approved by the user in v1 use). That means the same colour constants (orange `\033[38;5;208m` for `✻`, bold
+  bullets, dim `⎿`), the same `_bullet`/`_wrap` shapes, and the same width rule. Extract the shared bits into
+  `local_executor/style.py`, and have `View` import them so nothing is duplicated. Specifically:
+  - header line as in `View.header`: `✻ <model> · local executor · <label or kind> · <repo>`, followed by the box below;
+  - `stream`: printed live after `✻ Thinking…` in dim italics, wrapped as in `View.thinking`;
+  - `read` result: numbered lines as in `View.read` (`  ⎿  12 │ code`), capped at 20 lines, then `… N more`;
+  - `edit`: as in `View.result`, `⏺ Update(path)` then `⎿  ✓ Applied — N line(s) added, M removed` and the
+    numbered red/green rows (capped at 20). A rejected edit shows `✗ Rejected — <reason>. File left untouched.`
+  - `run_start`: a rounded box (`╭─ local-executor ─…╮`, `│ ← from: <caller> · <repo>`, `│ goal: …`, `│ check: …`, `╰…╯`).
+  - `action`: `⏺ Grep("pat", glob="*.ts")`, `⏺ Read(path:start-end)`, `⏺ Update(path)`, `⏺ Create(path)`, `⏺ Check`, `⏺ Symbols("q")`, `⏺ List(path)`, with the note below as `  ✻ "<note>"`, dimmed.
+  - `result`: `  ⎿  <summary>`.
+  - `edit`: under `⎿`, red `-` and green `+` diff lines, capped at 20 lines, then `… +N lines`.
+  - `check`: `✓ N passed` in green or `✗ N failed — <first failure>` in red.
+  - `rollback`: a yellow `↶ rolled back: <reason>`.
+  - `ask`: a cyan `? <question>`.
+  - `run_end`: `⏺ Done — GREEN|RED|NEEDS ANSWER (n steps · n checks · 48s · 21k local tokens)` and `  ⎿  lessons saved: n · example saved`.
+  - `thinking`: a spinner line `✻ Thinking… (12s)`, redrawn in place on a TTY. Without a TTY it is printed once.
+  - The status line is pinned at the bottom on a TTY: `✻ step 5/30 · ctx 14k/48k · 48s · queue 0`.
+- `color` is True only on a TTY and when `NO_COLOR` is unset. Lines are truncated to the terminal width.
+
+- [ ] **Step 1: Write failing tests** (`color=False`, width 80, events built by hand):
+  - `test_box_header`: a `run_start` render contains `╭─ local-executor`, `goal: fix rounding`, `check: npx vitest`, and every line is ≤ 80 chars.
+  - `test_action_lines`: a grep action gives `⏺ Grep("total", glob="*.ts")` with the note line `✻ "the total…"`; a read action gives `⏺ Read(src/a.ts:1-60)`.
+  - `test_edit_diff_capped`: a 50-line diff gives ≤ 22 lines, ending `… +`.
+  - `test_check_and_end`: green check gives `✓ 6 passed`; a red one gives `✗ 1 failed — cart.test.ts`; `run_end` green gives `⏺ Done — GREEN (5 steps · 1 check`.
+  - `test_replay_last`: write the events of a finished run to a temp `LE_HOME`. `watch(None, follow=False)` with `--last` semantics prints the box first and `Done` last, then returns 0.
+  - `test_no_ansi_without_tty`: the rendered text contains no `\x1b[`.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3:** Implement with ANSI escapes only (stdlib, no curses). The pinned status line uses
+  save-cursor / restore-cursor on a TTY.
+- [ ] **Step 4:** Run. Expected: PASS. Manually run `le visualize --last` after any fake run and check that it reads like the spec mock.
+- [ ] **Step 5:** Commit `feat: le visualize — live Claude-style view of runs`.
 
 ### Task 11: Agent instructions for every cloud agent
 

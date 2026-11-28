@@ -100,6 +100,7 @@ le explore "<question>" --repo DIR      # ported
 le server start|stop|status
 le stats [--since 7d]                   # local tokens, outcomes, per label
 le capabilities [--json]                # what it can do, measured track record, status (for the calling AI)
+le visualize [--last | --run ID]        # watch runs live, Claude Code style (for the user)
 ```
 
 `--repo` defaults to the git root of the current directory. Exit codes: 0 green, 1 gave up red (files
@@ -170,6 +171,16 @@ save the user's tokens; the user calls it directly only sometimes. So:
 
   The agent instructions tell the caller to run `le capabilities` once per session before its first
   delegation, and again after a red run.
+- **Watching it work: `le visualize`** (user's request, 2026-11-28). Callers are AIs, so progress normally
+  lands only in their context. Every run therefore writes an event stream (`runs/<id>/events.jsonl`: run start
+  with goal/check/repo/caller, queued, server starting, baseline, each model action with its note, tool result,
+  edit diff, check result, rollback, ask, run end). `le visualize` renders it live in a terminal, styled like
+  Claude Code and with the same look as v1's `View` that the user watched in a herdr pane during the Bukumed pilot
+  (orange `✻ <model> · local executor` header, the model's output streaming live under `✻ Thinking…`, `Read` with
+  numbered lines, `Update` with numbered coloured diff rows and `✓ Applied`). It adds a header box (who ordered it, goal, check), `⏺ Action(args)` lines with `⎿` results, coloured
+  diffs for edits, `✻` model notes, a spinner while the model thinks, and a bottom status line (step n/30,
+  context used/48k, elapsed, queue). With no run in progress it waits for the next one; `--last` / `--run <id>`
+  replay a past run. It only reads the files; it never affects a run.
 - **Server on demand** (Claude's call): `le run` starts the server itself when it is down, and it stops itself
   after 10 idle minutes (user's choice), so no agent has to ask the user to start it and the GPU is freed when unused. If the
   GPU has no room (e.g. a game is running), the start fails fast and `le run` exits 2; the caller then does the
