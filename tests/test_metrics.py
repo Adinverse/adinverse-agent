@@ -166,6 +166,17 @@ class StatsRowsTest(unittest.TestCase):
         self.assertIsNone(out[0]["median_turns"])
         self.assertIn("n/a", metrics.format_stats(out))
 
+    def test_stats_green_rate_ignores_asks_and_infra_failures(self):
+        rows = [{"ts": "2026-11-28T10:00:00+07:00", "tool": "run", "label": "A", "outcome": o, "run_outcome": ro}
+                for o, ro in (("green", "green"), ("failed", "red"), ("need_info", "ask"), ("failed", "busy"),
+                              ("failed", "server_down"))]
+        out = metrics.stats_rows(rows)
+        self.assertEqual(out[0]["runs"], 5)
+        self.assertEqual(out[0]["green_rate"], 0.5)
+        only_asks = metrics.stats_rows([dict(rows[2])])
+        self.assertIsNone(only_asks[0]["green_rate"])
+        self.assertIn("A | 1 | n/a", metrics.format_stats(only_asks))
+
     def test_median_turns_per_green_run(self):
         try:
             from test_claude_tokens import session_lines, write, RUN

@@ -45,6 +45,14 @@ class TestCapabilities(unittest.TestCase):
         t = cap.track_record(mixed)["fix"]
         self.assertEqual((t["runs"], t["green"], t["median_steps"], t["median_minutes"]), (4, 3, 5, 2.0))
 
+    def test_track_record_ignores_runs_that_never_reached_the_model(self):
+        base = {"tool": "run", "kind": "fix", "outcome": "failed", "steps": 0}
+        infra = [dict(base, run_outcome=o) for o in ("busy", "server_down", "error")]
+        infra.append(dict(base, run_outcome="interrupted", started=False))
+        self.assertEqual(cap.track_record(infra), {})
+        t = cap.track_record(rows("fix", 3, 3) + infra + [dict(base, run_outcome="interrupted", started=True)])
+        self.assertEqual((t["fix"]["runs"], t["fix"]["green"]), (4, 3))
+
     def test_track_record_hints(self):
         t = cap.track_record(rows("rename", 10, 9) + rows("add-test", 6, 1) + rows("fix", 2, 2) + rows("i18n", 10, 4))
         self.assertEqual(t["rename"]["hint"], "delegate")

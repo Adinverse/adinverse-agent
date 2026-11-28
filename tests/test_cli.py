@@ -357,6 +357,34 @@ class TestOther(CliCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("lab | 1 | 100% | n/a | n/a", r.stdout)
 
+    def test_stats_counts_only_run_rows(self):
+        m = metrics.Meter()
+        mp = str(self.home / "metrics.jsonl")
+        metrics.record("run", "run", "green", m, label="lab", path=mp, extra={"run_outcome": "green"})
+        metrics.record("triage", "local", "failed", m, label="lab", path=mp)
+        metrics.record("run", "run", "need_info", m, label="lab", path=mp, extra={"run_outcome": "ask"})
+        r = self.adin("stats", "--label", "lab", env={**self.env, "ADIN_CLAUDE_PROJECTS": str(self.plain)})
+        self.assertIn("lab | 2 | 100% |", r.stdout)
+
+    def test_interrupted_while_queued_is_marked_not_started(self):
+        holder = subprocess.Popen(
+            [sys.executable, "-c", "import time\nfrom adinverse_agent import server\n"
+             "with server.gpu_lock(5):\n print('held', flush=True); time.sleep(20)"],
+            stdout=subprocess.PIPE, text=True, env=self.env, cwd=ROOT)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        p = subprocess.Popen([sys.executable, ADIN, "run", "x", "--check", "true"], cwd=self.repo,
+                             env=self.script([DONE]), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 10
+        while not (self.home / "gpu.queue").exists() or not (self.home / "gpu.queue").read_text().strip():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        p.send_signal(signal.SIGTERM)
+        p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 130)
+        row = metrics.load(str(self.home / "metrics.jsonl"))[-1]
+        self.assertEqual((row["run_outcome"], row["started"]), ("interrupted", False))
+
     def test_triage_preset_from_any_cwd(self):
         r = self.adin("triage", "--preset", "bukumed", "--repo", str(self.repo), cwd=self.plain)
         self.assertEqual(r.returncode, 0, r.stderr)

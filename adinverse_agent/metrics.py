@@ -127,8 +127,20 @@ def format_table(summary, by):
     return "\n".join(lines)
 
 
+NOT_RATED = ("busy", "server_down", "error")
+
+
+def rated(row) -> bool:
+    """Whether a run row says something about the model: asks wait for their resume, and runs that never reached
+    the model (GPU busy, server down, a tool error, interrupted before it started) say nothing."""
+    ro = row.get("run_outcome")
+    if row.get("outcome") == "need_info" or ro == "ask" or ro in NOT_RATED:
+        return False
+    return not (ro == "interrupted" and row.get("started") is False)
+
+
 def stats_rows(rows, sessions_root=None):
-    """Per label (or repo): runs, green rate, retries, median Claude turns per green run.
+    """Per label (or repo): runs, green rate (over `rated` rows only), retries, median Claude turns per green run.
 
     Turns = turns_before_call + turns_after_report of the session that holds the row's run_id; None (shown
     "n/a") when there is no run_id or no session. Rows from before v2 (no run_id/retries) still summarise.
@@ -150,7 +162,9 @@ def stats_rows(rows, sessions_root=None):
                 c = claude_tokens.delegation_cost(sess, rid, local_rows=[])
                 if c["turns_before_call"] is not None:
                     turns.append(c["turns_before_call"] + c["turns_after_report"])
-        out.append({"key": key, "runs": len(rs), "green": len(green), "green_rate": len(green) / len(rs),
+        n_rated = sum(1 for r in rs if rated(r))
+        out.append({"key": key, "runs": len(rs), "green": len(green),
+                    "green_rate": len(green) / n_rated if n_rated else None,
                     "retries": sum(r.get("retries") or 0 for r in rs) if any("retries" in r for r in rs) else None,
                     "median_turns": statistics.median(turns) if turns else None})
     return out
@@ -160,7 +174,8 @@ def format_stats(stats):
     lines = ["label/repo | runs | green rate | retries | median Claude turns per green run"]
     for s in stats:
         t = "n/a" if s["median_turns"] is None else f"{s['median_turns']:g}"
-        lines.append(f"{s['key']} | {s['runs']} | {s['green_rate']:.0%} | {'n/a' if s['retries'] is None else s['retries']} | {t}")
+        rate = "n/a" if s["green_rate"] is None else f"{s['green_rate']:.0%}"
+        lines.append(f"{s['key']} | {s['runs']} | {rate} | {'n/a' if s['retries'] is None else s['retries']} | {t}")
     return "\n".join(lines)
 
 

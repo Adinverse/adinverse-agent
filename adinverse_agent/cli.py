@@ -204,7 +204,7 @@ def _config(a):
 
 
 def _metrics(cfg: RunConfig, run_id: str, outcome: str, run_outcome: str, queue_s: float = 0.0,
-             res: RunResult = None, wall_s: float = 0.0) -> None:
+             res: RunResult = None, wall_s: float = 0.0, started: bool = True) -> None:
     """One best-effort metrics row; never raises."""
     try:
         meter = metrics.Meter()
@@ -213,7 +213,7 @@ def _metrics(cfg: RunConfig, run_id: str, outcome: str, run_outcome: str, queue_
         metrics.record("run", "resume" if cfg.resume_log else "run", outcome, meter, label=cfg.label,
                        extra={"run_id": run_id, "steps": res.steps if res else 0, "checks": res.checks if res else 0,
                               "repo": cfg.repo, "kind": cfg.kind, "run_outcome": run_outcome,
-                              "queue_s": round(queue_s, 2), "wall_s": round(wall_s, 1)})
+                              "queue_s": round(queue_s, 2), "wall_s": round(wall_s, 1), "started": started})
     except Exception:  # noqa: BLE001
         pass
 
@@ -265,12 +265,13 @@ def cmd_run(a) -> int:
             _print_result(a, run_id, res)
             return 2
     except KeyboardInterrupt as e:
-        if state["started"] and "before it started" not in str(e):
+        began = state["started"] and "before it started" not in str(e)
+        if began:
             what = "touched files restored" if not getattr(e, "unrestored", None) else "restore incomplete"
         else:
             what = "nothing was changed"
         q = state["queue_s"] if state["started"] else time.monotonic() - t_lock
-        _metrics(cfg, run_id, "failed", "interrupted", q)
+        _metrics(cfg, run_id, "failed", "interrupted", q, started=began)
         unrestored = list(getattr(e, "unrestored", []) or [])
         msg = f"{CMD}: INTERRUPTED — {what} (run {run_id})"
         if a.json:
@@ -310,7 +311,7 @@ def cmd_stats(a) -> int:
     if not path:
         print("metrics disabled (ADIN_METRICS=off)")
         return 0
-    rows = metrics.filter_rows(metrics.load(path), since, a.label)
+    rows = metrics.filter_rows(metrics.load(path), since, a.label, tool="run")
     from . import claude_tokens
     root = paths.env("CLAUDE_PROJECTS", claude_tokens.DEFAULT_PROJECTS_ROOT)
     print(metrics.format_stats(metrics.stats_rows(rows, root)))
