@@ -6,6 +6,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -60,7 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--wait", type=_duration, help="how long to wait for the GPU (default 30m)")
     r.add_argument("--keep", action="store_true", default=None, help="keep the edits of a red run")
     r.add_argument("--label")
-    r.add_argument("--kind", help="task kind for the track record (default: guessed from the goal)")
+    r.add_argument("--kind", choices=capabilities.KINDS, help="task kind for the track record (default: guessed from the goal)")
     r.add_argument("--json", action="store_true", help="print the report as one JSON object")
     r.add_argument("--resume", metavar="ID", help="continue a run that asked a question")
     r.add_argument("--answer", help="the answer, with --resume")
@@ -176,13 +177,13 @@ def _config(a):
     return cfg, None
 
 
-def _metrics(cfg: RunConfig, run_id: str, res: RunResult) -> None:
+def _metrics(cfg: RunConfig, run_id: str, res: RunResult, wall_s: float = 0.0) -> None:
     meter = metrics.Meter()
     meter.add(res.usage[0], res.usage[1], res.usage[2])
     metrics.record("run", "resume" if cfg.resume_log else "run", METRIC_OUTCOME.get(res.outcome, "failed"), meter,
                    label=cfg.label,
                    extra={"run_id": run_id, "steps": res.steps, "checks": res.checks, "repo": cfg.repo,
-                          "kind": cfg.kind, "run_outcome": res.outcome})
+                          "kind": cfg.kind, "run_outcome": res.outcome, "wall_s": round(wall_s, 1)})
 
 
 def cmd_run(a) -> int:
@@ -193,6 +194,9 @@ def cmd_run(a) -> int:
     if not repo.is_dir() or not _is_git_repo(repo):
         return _bad(f"not a git repository: {repo}")
     run_id = cfg.run_id
+    if not a.resume and not a.kind:
+        _say(f"{CMD}: kind={cfg.kind} (guessed; pass --kind to set)")
+    wall_s = 0.0
     wait = a.wait if a.wait is not None else DEFAULT_WAIT_S
     fake = bool(os.environ.get("LE_FAKE_SCRIPT"))
     try:
@@ -200,7 +204,11 @@ def cmd_run(a) -> int:
             with server.gpu_lock(wait):
                 if not fake:
                     server.ensure_up()
-                res = agent.run(cfg, events=_Progress(run_id))
+                t0 = time.monotonic()
+                try:
+                    res = agent.run(cfg, events=_Progress(run_id))
+                finally:
+                    wall_s = time.monotonic() - t0
         except server.Busy:
             msg = f"GPU busy for {wait}s; do the task yourself or retry later"
             print(json.dumps({"run_id": run_id, "outcome": "busy", "exit_code": 5, "message": msg}) if a.json
@@ -222,7 +230,7 @@ def cmd_run(a) -> int:
         report.save_run(run_id, cfg, res)
     except OSError as e:
         _say(f"{CMD}: could not save run: {e}")
-    _metrics(cfg, run_id, res)
+    _metrics(cfg, run_id, res, wall_s)
     _print_result(a, run_id, res)
     return res.exit_code
 

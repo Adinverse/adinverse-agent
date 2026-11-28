@@ -1,6 +1,7 @@
 """`adin capabilities`: what the calling AI can and cannot delegate, with the measured track record and live status."""
 import json
 import os
+import re
 import statistics
 import subprocess
 from pathlib import Path
@@ -10,17 +11,17 @@ from . import agent, client, context, memory, metrics, server
 KINDS = ("fix", "add-test", "rename", "i18n", "repeated-edit", "other")
 MIN_RUNS, DELEGATE_RATE, AVOID_RATE = 3, 0.6, 0.3
 _RULES = (
-    ("rename", ("rename",)),
-    ("i18n", ("translation", "i18n", "locale")),
-    ("add-test", ("add a test", "add test", "test for", "tests for")),
-    ("fix", ("fix", "bug", "wrong")),
+    ("rename", (r"rename",)),
+    ("i18n", (r"translations?", r"i18n", r"locales?")),
+    ("add-test", (r"add (?:a |some )?tests?", r"tests? for")),
+    ("fix", (r"fix(?:es|ed|ing)?", r"bugs?", r"wrong")),
 )
 
 
 def guess_kind(goal: str) -> str:
     g = (goal or "").lower()
-    for kind, words in _RULES:
-        if any(w in g for w in words):
+    for kind, pats in _RULES:
+        if any(re.search(rf"\b{p}\b", g) for p in pats):
             return kind
     return "other"
 
@@ -37,19 +38,21 @@ def _hint(runs: int, green: int) -> str:
 
 
 def track_record(rows: list[dict]) -> dict[str, dict]:
-    """Per kind from `run` metric rows (rows without a known kind are ignored)."""
+    """Per kind from `run` rows. Ignored: no known kind, other tools, and asks (the resume counts instead).
+    Medians cover green runs only; minutes use wall_s (older rows without it are skipped)."""
     out = {}
     for kind in KINDS:
-        rs = [r for r in rows if r.get("kind") == kind and r.get("tool", "run") == "run"]
+        rs = [r for r in rows if r.get("kind") == kind and r.get("tool", "run") == "run"
+              and r.get("outcome") != "need_info" and r.get("run_outcome") != "ask"]
         if not rs:
             continue
-        green = sum(1 for r in rs if r.get("outcome") == "green")
-        steps = [r["steps"] for r in rs if isinstance(r.get("steps"), (int, float))]
-        mins = [r["seconds"] / 60 for r in rs if isinstance(r.get("seconds"), (int, float))]
-        out[kind] = {"runs": len(rs), "green": green,
+        greens = [r for r in rs if r.get("outcome") == "green"]
+        steps = [r["steps"] for r in greens if isinstance(r.get("steps"), (int, float))]
+        mins = [r["wall_s"] / 60 for r in greens if isinstance(r.get("wall_s"), (int, float))]
+        out[kind] = {"runs": len(rs), "green": len(greens),
                      "median_steps": statistics.median(steps) if steps else 0,
                      "median_minutes": round(statistics.median(mins), 1) if mins else 0.0,
-                     "hint": _hint(len(rs), green)}
+                     "hint": _hint(len(rs), len(greens))}
     return out
 
 
@@ -112,7 +115,7 @@ def render_text(data: dict) -> str:
     out = ["adin capabilities", "can:"] + [f"  - {c}" for c in data["can"]]
     out += ["cannot:"] + [f"  - {c}" for c in data["cannot"]]
     out.append("limits: " + ", ".join(lim[k] for k in ("context", "steps", "time", "concurrency", "brief")))
-    out.append("track record:")
+    out.append("track record: (all repos; medians over green runs)")
     tr = data["track_record"]
     if not tr:
         out.append("  no data yet")

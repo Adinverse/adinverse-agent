@@ -13,7 +13,7 @@ ADIN = str(Path(__file__).resolve().parents[1] / "adin")
 
 def rows(kind, n, green):
     return [{"tool": "run", "kind": kind, "outcome": "green" if i < green else "failed", "steps": 5,
-             "seconds": 120} for i in range(n)]
+             "seconds": 1, "wall_s": 120} for i in range(n)]
 
 
 def data(repo=None):
@@ -28,6 +28,22 @@ class TestCapabilities(unittest.TestCase):
         self.assertEqual(cap.guess_kind("fix rounding in cart total"), "fix")
         self.assertEqual(cap.guess_kind("add a test for cart"), "add-test")
         self.assertEqual(cap.guess_kind("tidy"), "other")
+
+    def test_guess_kind_word_boundaries(self):
+        self.assertNotEqual(cap.guess_kind("add fixtures for cart"), "fix")
+        self.assertEqual(cap.guess_kind("remove the debug log"), "other")
+        self.assertEqual(cap.guess_kind("use localeCompare for sorting"), "other")
+
+    def test_track_record_filters(self):
+        self.assertEqual(cap.track_record([]), {})
+        junk = [{"tool": "run", "outcome": "green", "steps": 1}, {"tool": "digest", "kind": "fix", "outcome": "green"},
+                {"tool": "run", "kind": "fix", "outcome": "need_info", "run_outcome": "ask", "steps": 2}]
+        self.assertEqual(cap.track_record(junk), {})
+        old = [{"tool": "run", "kind": "fix", "outcome": "green", "steps": 4, "seconds": 9}] * 3
+        self.assertEqual(cap.track_record(old)["fix"]["median_minutes"], 0.0)
+        mixed = rows("fix", 3, 3) + [{"tool": "run", "kind": "fix", "outcome": "failed", "steps": 30, "wall_s": 9000}]
+        t = cap.track_record(mixed)["fix"]
+        self.assertEqual((t["runs"], t["green"], t["median_steps"], t["median_minutes"]), (4, 3, 5, 2.0))
 
     def test_track_record_hints(self):
         t = cap.track_record(rows("rename", 10, 9) + rows("add-test", 6, 1) + rows("fix", 2, 2) + rows("i18n", 10, 4))
