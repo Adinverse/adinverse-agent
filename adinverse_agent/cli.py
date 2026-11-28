@@ -73,7 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("action", nargs="?", choices=["start", "stop", "status"])
     sv.add_argument("--force", action="store_true", help="with stop: stop it even while a run is using it")
     sp = sub.add_parser("stop", help="stop the model server now (--force: even while a run is using it)")
-    sp.add_argument("--force", action="store_true", help="interrupt the running run (files restored) and stop")
+    sp.add_argument("--force", action="store_true", help="interrupt the running run (and cancel queued ones) and stop")
     st = sub.add_parser("stats", help="runs, green rate, retries per label")
     st.add_argument("--since", type=_duration, help="e.g. 7d")
     st.add_argument("--label")
