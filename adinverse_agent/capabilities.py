@@ -38,12 +38,12 @@ def _hint(runs: int, green: int) -> str:
 
 
 def track_record(rows: list[dict]) -> dict[str, dict]:
-    """Per kind from `run` rows. Ignored: no known kind, other tools, and asks (the resume counts instead).
+    """Per kind from `run` rows. Ignored: no known kind, other tools, asks (the resume counts instead) and runs
+    that never reached the model (busy, server down, error, interrupted before it started; see metrics.rated).
     Medians cover green runs only; minutes use wall_s (older rows without it are skipped)."""
     out = {}
     for kind in KINDS:
-        rs = [r for r in rows if r.get("kind") == kind and r.get("tool", "run") == "run"
-              and r.get("outcome") != "need_info" and r.get("run_outcome") != "ask"]
+        rs = [r for r in rows if r.get("kind") == kind and r.get("tool", "run") == "run" and metrics.rated(r)]
         if not rs:
             continue
         greens = [r for r in rs if r.get("outcome") == "green"]
