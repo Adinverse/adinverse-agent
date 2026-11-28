@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tomllib
 from collections import Counter
 from datetime import date
@@ -233,7 +234,13 @@ def _doctor_lines(results) -> list[str]:
     return [f"  {'ok  ' if ok else 'FAIL'} {name}: {detail}" for name, ok, detail in results]
 
 
-def init_repo(repo: Path, learn_docs: bool = False, preset: str | None = None, learn_fn=None) -> str:
+LEARN_WAIT_S = 600
+
+
+def init_repo(repo: Path, learn_docs: bool = False, preset: str | None = None, learn_fn=None,
+              status: dict | None = None) -> str:
+    """Set up the repo; `status["code"]` is set to 2 (server down) or 5 (GPU busy) when --learn could not run."""
+    status = {} if status is None else status
     top = _toplevel(Path(repo))
     if top is None:
         raise NotGitRepo(f"adin init: not a git repo: {repo}; nothing created")
@@ -250,11 +257,20 @@ def init_repo(repo: Path, learn_docs: bool = False, preset: str | None = None, l
                 lines.append(f"preset skipped: {e}")
     added = seed_notes(repo, facts_from(found))
     if learn_docs:
+        def queued():
+            print(f"adin init: queued behind {server.queued() + 1} run(s), waiting up to {LEARN_WAIT_S}s",
+                  file=sys.stderr, flush=True)
         try:
-            server.ensure_up()  # honours ADIN_AUTOSTART
-            added += (learn_fn or learn)(repo)
-        except (client.ServerDown, server.Busy):
-            lines.append("learn skipped: server down")
+            with server.gpu_lock(LEARN_WAIT_S, on_wait=queued, run_id="init"):
+                server.ensure_up()  # honours ADIN_AUTOSTART
+                server.touch()
+                added += (learn_fn or learn)(repo)
+        except server.Busy:
+            lines.append(f"learn skipped: GPU busy for {LEARN_WAIT_S}s — do it yourself or retry later")
+            status["code"] = 5
+        except client.ServerDown:
+            lines.append("learn skipped: server down — do it yourself")
+            status["code"] = 2
         except (client.BadOutput, OSError) as e:
             lines.append(f"learn skipped: {e}")
     if added:
