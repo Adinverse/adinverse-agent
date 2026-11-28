@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible benchmark for the local executor: pilot-shaped tasks on small fixture repos.
+"""Reproducible benchmark for adin's local model: pilot-shaped tasks on small fixture repos.
 
 Each run copies a fixture from bench/fixtures/ into a fresh git repo, runs the tool exactly as Claude would
 (task.py or exec_edit.py, --quiet), then runs the task's check command. Reported per task and in total:

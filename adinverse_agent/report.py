@@ -1,5 +1,6 @@
 """The short report the calling AI reads, plus the run store used for --resume."""
 import json
+import math
 import re
 import secrets
 from dataclasses import asdict
@@ -68,6 +69,9 @@ def _dur(s: float) -> str:
 
 
 def _k(tokens: float) -> str:
+    """1.2k; under 1k one decimal rounded up, so a non-empty brief never shows 0k."""
+    if 0 < tokens < 1000:
+        return f"{math.ceil(tokens / 100) / 10:g}k"
     return f"{round(tokens / 1000, 1):g}k"
 
 

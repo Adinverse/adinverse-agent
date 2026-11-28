@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Triage: the local model reads a ticket, searches the repo, and decides whether the
-ticket is small enough for the local executor or needs Claude.
+ticket is small enough for the local model (`adin run`) or needs Claude.
 
 Every ticket goes through here first while the local model is up. The model proposes
 search terms, `git grep` finds the code (the model never sees more than that), the model

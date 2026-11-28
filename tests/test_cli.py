@@ -185,6 +185,30 @@ class TestFixRound(CliCase):
         self.assertRegex(r.stderr, r"queued behind 1 run\(s\), waiting up to 20s")
         self.assertGreater(self.last_row()["queue_s"], 0.5)
 
+    def test_queued_event_written(self):
+        holder = subprocess.Popen(
+            [sys.executable, "-c", "import time\nfrom adinverse_agent import server\n"
+             "with server.gpu_lock(5):\n print('held', flush=True); time.sleep(1.5)"],
+            stdout=subprocess.PIPE, text=True, env=self.env, cwd=ROOT)
+        self.addCleanup(lambda: (holder.kill(), holder.wait(), holder.stdout.close()))
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        r = self.adin("run", "x", "--check", CHECK_CMD, "--wait", "20s", "--json", env=self.script([EDIT, CHECK, DONE]))
+        rid = json.loads(r.stdout)["run_id"]
+        evs = [json.loads(l) for l in (self.home / "runs" / rid / "events.jsonl").read_text().splitlines()]
+        self.assertEqual(evs[0]["type"], "queued")
+        self.assertEqual((evs[0]["position"], evs[0]["wait_s"]), (1, 20))
+
+    def test_server_starting_event_and_down_report_paths_exist(self):
+        env = {**self.env, "ADIN_URL": "http://127.0.0.1:9/v1/chat/completions", "ADIN_AUTOSTART": "1",
+               "ADIN_LLAMA_SERVER": "/nonexistent/llama-server"}
+        r = self.adin("run", "x", "--check", CHECK_CMD, env=env)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        rid = r.stdout.split("run: ")[1].split()[0]
+        evs = [json.loads(l)["type"] for l in (self.home / "runs" / rid / "events.jsonl").read_text().splitlines()]
+        self.assertIn("server_starting", evs)
+        diff = r.stdout.split("diff: ")[1].split()[0]
+        self.assertTrue(Path(diff).is_file(), r.stdout)
+
     def test_no_queue_notice_when_free(self):
         r = self.run_green()
         self.assertNotIn("queued", r.stderr)
@@ -275,6 +299,27 @@ class TestFixRound(CliCase):
                 self.assertEqual(json.loads(buf.getvalue())["unrestored"], ["calc.py"])
             else:
                 self.assertIn("⚠ not restored: calc.py", buf.getvalue())
+
+    def test_sigterm_after_the_run_reports_the_real_outcome(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        self.addCleanup(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
+        real_save = cli.report.save_run
+
+        def save_then_signal(*a, **k):
+            os.kill(os.getpid(), signal.SIGTERM)  # the caller's timeout lands while the report is being written
+            return real_save(*a, **k)
+        f = Path(self.tmp.name) / "s.json"
+        f.write_text(json.dumps([EDIT, CHECK, DONE]))
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {**self.env, "ADIN_FAKE_SCRIPT": str(f)}), \
+                mock.patch.object(cli.report, "save_run", save_then_signal), redirect_stdout(buf):
+            rc = cli.main(["run", "x", "--check", CHECK_CMD, "--repo", str(self.repo)])
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertTrue(buf.getvalue().startswith("⏺ adin: GREEN"), buf.getvalue())
+        self.assertEqual((self.repo / "calc.py").read_text(), BROKEN.replace("-", "+"))
 
     def test_bad_numbers_and_resume_flags(self):
         for args in (["--steps", "0"], ["--steps", "-3"], ["--timeout", "0s"], ["--answer", "x"],

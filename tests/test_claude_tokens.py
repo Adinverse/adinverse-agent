@@ -110,5 +110,23 @@ class DelegationTest(unittest.TestCase):
         self.assertEqual(claude_tokens.delegation_cost(p, RUN, local_rows=[])["turns_before_call"], 1)
 
 
+class ProjectsRootTest(unittest.TestCase):
+    def test_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            home, cfg = Path(d) / "home", Path(d) / "cfg"
+            company, plain = home / ".claude-company" / "projects", home / ".claude" / "projects"
+            company.mkdir(parents=True)
+            env = {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(cfg)}
+            with mock.patch.dict(os.environ, env):
+                os.environ.pop("ADIN_CLAUDE_PROJECTS", None)
+                self.assertEqual(claude_tokens.projects_root(), company)
+                plain.mkdir(parents=True)
+                self.assertEqual(claude_tokens.projects_root(), plain)
+                (cfg / "projects").mkdir(parents=True)
+                self.assertEqual(claude_tokens.projects_root(), cfg / "projects")
+                os.environ["ADIN_CLAUDE_PROJECTS"] = str(Path(d) / "explicit")
+                self.assertEqual(claude_tokens.projects_root(), Path(d) / "explicit")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -45,6 +45,12 @@ class ReportTest(unittest.TestCase):
         self.assertLessEqual(len(lines), 40)
         self.assertNotIn("\x1b", text)
 
+    def test_brief_under_1k_shows_one_decimal(self):
+        self.assertIn("brief: 0.1k/3k tokens", report.render_text(RID, result(brief_tokens=40)))
+        self.assertIn("brief: 0.5k/3k tokens", report.render_text(RID, result(brief_tokens=450)))
+        self.assertIn("brief: 1.2k/3k tokens", report.render_text(RID, result(brief_tokens=1200)))
+        self.assertIn("brief: 0k/3k tokens", report.render_text(RID, result(brief_tokens=0)))
+
     def test_unrestored_reason_shown(self):
         res = result(**RED, unrestored=["a.py", "b.py"], unrestored_why={"a.py": "changed outside the run"})
         self.assertIn("⚠ not restored: a.py (changed outside the run), b.py", report.render_text(RID, res))

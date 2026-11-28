@@ -116,8 +116,33 @@ class RenderTest(unittest.TestCase):
         self.assertIn("\x1b[", visualize.render_event(ev, True, W))
 
     def test_unknown_event_is_empty(self):
-        self.assertEqual(r({"type": "queued"}), "")
         self.assertEqual(r({"type": "weird"}), "")
+
+    def test_header_says_adin(self):
+        out = r(START)
+        self.assertIn("· adin ·", out)
+        self.assertNotIn("local executor", out)
+
+    def test_queued_and_server_starting(self):
+        self.assertIn("queued: position 2, waiting up to 1800s", r({"type": "queued", "position": 2, "wait_s": 1800}))
+        self.assertIn("starting the model server", r({"type": "server_starting"}))
+
+    def test_run_pid_found_after_queued_events(self):
+        old = os.environ.get("ADIN_HOME")
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["ADIN_HOME"] = d
+            try:
+                w = EventWriter("rid")
+                w.emit("queued", position=1, wait_s=5)
+                w.emit("queued", position=1, wait_s=5)
+                w.emit("server_starting")
+                w.emit("run_start", pid=4242)
+                self.assertEqual(events.run_pid("rid"), 4242)
+            finally:
+                if old is None:
+                    os.environ.pop("ADIN_HOME", None)
+                else:
+                    os.environ["ADIN_HOME"] = old
 
     def test_wrap_loses_no_characters(self):
         tok = "".join(chr(97 + i % 26) for i in range(100))

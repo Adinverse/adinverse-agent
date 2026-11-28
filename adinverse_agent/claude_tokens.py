@@ -20,11 +20,26 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from typing import NamedTuple, Optional
 
-from . import metrics
+from . import metrics, paths
+
+
+def projects_root() -> Path:
+    """Where Claude Code keeps its transcripts: ADIN_CLAUDE_PROJECTS, else the first that exists of
+    $CLAUDE_CONFIG_DIR/projects, ~/.claude/projects, ~/.claude-company/projects (default ~/.claude/projects)."""
+    explicit = paths.env("CLAUDE_PROJECTS")
+    if explicit:
+        return Path(explicit).expanduser()
+    home = Path(os.environ.get("HOME") or Path.home())
+    cands = []
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        cands.append(Path(os.environ["CLAUDE_CONFIG_DIR"]).expanduser() / "projects")
+    cands += [home / ".claude" / "projects", home / ".claude-company" / "projects"]
+    return next((c for c in cands if c.is_dir()), home / ".claude" / "projects")
+
 
 def default_project() -> str:
     """Claude Code project dir of the current working directory (cwd with / replaced by -)."""
-    return os.path.join("~/.claude-company/projects", os.getcwd().replace("/", "-"))
+    return os.path.join(str(projects_root()), os.getcwd().replace("/", "-"))
 
 
 DEFAULT_PROJECT = default_project()
@@ -102,9 +117,6 @@ def read_lines(path, subagents):
             yield from fh
 
 
-DEFAULT_PROJECTS_ROOT = Path("~/.claude-company/projects")
-
-
 def _run_epoch(run_id: str):
     """Local-time epoch of a run id's YYYYMMDD-HHMMSS prefix; None when it does not parse."""
     try:
@@ -134,14 +146,14 @@ def _has_result(path, run_id) -> bool:
                for d in _entries(path))
 
 
-def find_sessions_for_runs(run_ids, projects_root=DEFAULT_PROJECTS_ROOT) -> dict:
+def find_sessions_for_runs(run_ids, root=None) -> dict:
     """{run_id: transcript} in one pass over the candidate files (sessions and subagents).
 
     Files older than the oldest run are skipped by mtime; the rest are substring-scanned in binary, newest
     first, and a hit counts only when the id is in a tool_result of that file. Runs without a session are absent.
     """
     ids = list(dict.fromkeys(run_ids))
-    root = Path(projects_root).expanduser()
+    root = Path(root).expanduser() if root else projects_root()
     epochs = [e for e in map(_run_epoch, ids) if e is not None]
     floor = min(epochs) if epochs else 0
     files = []
@@ -167,8 +179,8 @@ def find_sessions_for_runs(run_ids, projects_root=DEFAULT_PROJECTS_ROOT) -> dict
     return out
 
 
-def find_session_for_run(run_id: str, projects_root: Path = DEFAULT_PROJECTS_ROOT):
-    return find_sessions_for_runs([run_id], projects_root).get(run_id)
+def find_session_for_run(run_id: str, root=None):
+    return find_sessions_for_runs([run_id], root).get(run_id)
 
 
 def _entries(path):

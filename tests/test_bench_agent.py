@@ -100,5 +100,39 @@ class FixtureTest(unittest.TestCase):
         self.assertIn("1000", out)
 
 
+class BenchLifecycleTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        p = mock.patch.dict("os.environ", {"ADIN_HOME": self.tmp + "/home"})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_busy_is_one_line_exit_5(self):
+        import io
+        from contextlib import redirect_stderr
+        from adinverse_agent import server
+        err = io.StringIO()
+        with mock.patch.object(bench_agent.server, "gpu_lock", side_effect=server.Busy("GPU busy for 1800s")), \
+                redirect_stderr(err):
+            self.assertEqual(bench_agent.main(["--repeat", "1"]), 5)
+        self.assertEqual(len(err.getvalue().strip().splitlines()), 1)
+        self.assertIn("GPU busy", err.getvalue())
+
+    def test_each_task_run_writes_events(self):
+        from adinverse_agent import events
+        seen = {}
+
+        def fake_run(cfg, events=None):
+            seen["run_id"] = cfg.run_id
+            events.emit("run_start", pid=1)
+            events.emit("run_end", outcome="red")
+            raise bench_agent.ServerDown("stop here")
+        with mock.patch.object(bench_agent.agent, "run", fake_run):
+            bench_agent.run_one(bench_agent.TASKS[2], 0, self.tmp)
+        self.assertRegex(seen["run_id"], r"^\d{8}-\d{6}-[0-9a-f]{4}$")
+        self.assertEqual([e["type"] for e in events.read_events(seen["run_id"])], ["run_start", "run_end"])
+
+
 if __name__ == "__main__":
     unittest.main()

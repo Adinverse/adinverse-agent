@@ -305,5 +305,13 @@ class RepoDirTest(unittest.TestCase):
         self.assertEqual(init._seeded(self.repo), {"a"})
 
 
+class HeldQueueFormatTest(unittest.TestCase):
+    def test_pid_start_queue_lines(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = Path(d)
+            (old / "gpu.queue").write_text(f"{os.getpid()}:12345\n")
+            self.assertIn("gpu.queue has live pid", paths._held(old))
+
+
 if __name__ == "__main__":
     unittest.main()

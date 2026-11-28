@@ -112,6 +112,11 @@ def render_event(ev: dict, color: bool, width: int, elapsed=None) -> str:
         label = ev.get("label") or ev.get("kind") or "run"
         out.append(style.header(model_name(), label, ev.get("repo", ""), p).lstrip("\n"))
         out += _box(ev, p, width)
+    elif t == "queued":
+        out.append(f"{p.Y}⧗ queued: position {ev.get('position', '?')}, waiting up to {ev.get('wait_s', '?')}s for the "
+                   f"GPU{p.X}")
+    elif t == "server_starting":
+        out.append(f"{p.ORANGE}✻{p.X} {p.DIM}starting the model server…{p.X}")
     elif t == "thinking":
         out.append(f"{p.ORANGE}✻{p.X} {p.IT}Thinking…{f' ({int(elapsed)}s)' if elapsed is not None else ''}{p.X}")
     elif t == "stream":

@@ -13,7 +13,9 @@ Exit codes: 0 green, 1 red (files restored), 2 server down/no GPU room, 3 the mo
 
 ## For users
 
-- `adin init --global` checks the machine and installs the instructions; `adin init` sets up a repo.
+- `adin` gets on your PATH through a symlink: `python3 adin init --global` (run from this checkout) creates or repairs
+  `~/.local/bin/adin -> <checkout>/adin` (a real file there is left alone and reported) and says if `~/.local/bin`
+  is not on PATH. It also checks the machine and installs the instructions; `adin init` sets up a repo.
 - `adin install-instructions` writes the Claude skill (`$CLAUDE_CONFIG_DIR/skills/adin/SKILL.md`, and
   `~/.claude/skills` if present) and a marked block in `~/.codex/AGENTS.md` / `~/.gemini/GEMINI.md` when those
   directories exist. Re-running replaces the block in place.

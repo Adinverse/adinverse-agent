@@ -212,7 +212,10 @@ def _write(path: Path, data: bytes, mode: Optional[int] = None) -> None:
     if mode is not None:
         os.chmod(path, mode)
     new = max(time.time_ns(), prev + 1_000_000_000)
-    os.utime(path, ns=(new, new))
+    try:
+        os.utime(path, ns=(new, new))
+    except OSError:
+        pass  # the content is written; a cache keyed on mtime is a lesser problem than a failed write
 
 
 class Workspace:

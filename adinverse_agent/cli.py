@@ -106,8 +106,11 @@ class _Progress:
     def __init__(self, run_id: str):
         self.inner = EventWriter(run_id)
         self.run_id = run_id
+        self.ended = False  # run_end seen: the outcome is settled, a signal must not turn it into "interrupted"
 
     def emit(self, type: str, **data) -> None:
+        if type == "run_end":
+            self.ended = True
         self.inner.emit(type, **data)
         line = None
         if type == "action":
@@ -231,25 +234,45 @@ def cmd_run(a) -> int:
     run_id = cfg.run_id
     if not a.resume and not a.kind:
         _say(f"{CMD}: kind={cfg.kind} (guessed; pass --kind to set)")
-    wall_s = 0.0
     wait = a.wait if a.wait is not None else DEFAULT_WAIT_S
     fake = bool(paths.env("FAKE_SCRIPT"))
     state = {"queue_s": 0.0, "started": False}
     t_lock = time.monotonic()
+    progress = _Progress(run_id)
 
-    def waiting():
-        _say(f"{CMD}: queued behind {server.queued() + 1} run(s), waiting up to {wait}s")
+    def on_signal(signum, frame):
+        if progress.ended:  # agent.run is done and the files are as its result says: report that, not "interrupted"
+            return
+        raise KeyboardInterrupt(f"signal {signum}")
 
+    old = None
+    if threading_main():
+        old = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+        for sig in old:
+            signal.signal(sig, on_signal)
+    try:
+        return _run_locked(a, cfg, run_id, wait, fake, state, t_lock, progress)
+    finally:
+        if old is not None:
+            for sig, h in old.items():
+                signal.signal(sig, h)
+
+
+def _run_locked(a, cfg, run_id, wait, fake, state, t_lock, progress) -> int:
+    wall_s = 0.0
     try:
         try:
-            with server.gpu_lock(wait, on_wait=waiting, run_id=run_id):
+            with server.gpu_lock(wait, on_wait=progress_waiting(progress, wait), run_id=run_id):
                 state["queue_s"] = time.monotonic() - t_lock
                 if not fake:
+                    if paths.env("AUTOSTART") != "0" and not client.health():
+                        progress.emit("server_starting")
+                        _say(f"{CMD}: starting the model server")
                     server.ensure_up()
                 state["started"] = True
                 t0 = time.monotonic()
                 try:
-                    res = agent.run(cfg, events=_Progress(run_id))
+                    res = agent.run(cfg, events=progress)
                 finally:
                     wall_s = time.monotonic() - t0
         except server.Busy:
@@ -263,6 +286,10 @@ def cmd_run(a) -> int:
             res = _simple_result("server_down", 2, f"{e}; do the task yourself")
             res.check_summary = "not run — the local model server is down: do the task yourself"
             _metrics(cfg, run_id, "failed", "server_down", state["queue_s"])
+            try:
+                report.save_run(run_id, cfg, res)  # the report's diff:/run: paths must exist
+            except OSError as e2:
+                _say(f"{CMD}: could not save run: {e2}")
             _print_result(a, run_id, res)
             return 2
     except KeyboardInterrupt as e:
@@ -298,6 +325,15 @@ def cmd_run(a) -> int:
     return res.exit_code
 
 
+def progress_waiting(progress: _Progress, wait: int):
+    """The gpu_lock on_wait callback: a `queued` event (for visualize) plus the stderr notice."""
+    def waiting():
+        pos = server.queued() + 1
+        progress.emit("queued", position=pos, wait_s=wait)
+        _say(f"{CMD}: queued behind {pos} run(s), waiting up to {wait}s")
+    return waiting
+
+
 def cmd_capabilities(a) -> int:
     repo = capabilities.repo_root(Path(a.repo).expanduser() if a.repo else None)
     data = capabilities.collect(repo)
@@ -315,7 +351,7 @@ def cmd_stats(a) -> int:
         return 0
     rows = metrics.filter_rows(metrics.load(path), since, a.label, tool="run")
     from . import claude_tokens
-    root = paths.env("CLAUDE_PROJECTS", claude_tokens.DEFAULT_PROJECTS_ROOT)
+    root = claude_tokens.projects_root()
     print(metrics.format_stats(metrics.stats_rows(rows, root)))
     return 0
 
