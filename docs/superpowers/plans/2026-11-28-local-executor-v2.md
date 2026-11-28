@@ -46,6 +46,8 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
   - Never `*key*`.
 - Read-only to the model: files named in the check command and every `--protect PATH`.
 - Report ≤ ~40 lines, fixed shape. `--json` prints the same as one object. Progress goes to stderr; colour only on a TTY.
+- Caller brief (`--brief TEXT|@file`): ≤ 3k estimated tokens, always in the prompt, never compacted. When it is over
+  budget, keep the head and add the report warning `brief cut at 3k tokens`; never fail.
 - Notes: `<repo>/.local-executor/notes.md`, ~2k tokens injected, ≤ 3 lessons distilled per run. The dir is added
   to `.git/info/exclude`.
 - Commits end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
@@ -178,7 +180,9 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
 - Produces:
   - `Step = NamedTuple(n: int, action: str, args: dict, result: str, compact: str)`;
   - `estimate_tokens(text: str) -> int` (`ceil(len/3.5)`);
-  - `class Context(goal: str, hints: list[str], repo_map: str, memory: str, budget: int = 49152 - 4096, keep_full: int = 6)`, with:
+  - `cap_brief(text: str, limit: int = 3000) -> tuple[str, bool]`: keeps the head; the bool says whether it was cut;
+  - `class Context(goal: str, hints: list[str], repo_map: str, memory: str, brief: str = "", budget: int = 49152 - 4096, keep_full: int = 6)`, with:
+    - `brief` is placed right after the goal, capped at 3k tokens (via `cap_brief`), and is never compacted;
     - `add(step: Step) -> None`;
     - `render() -> str` (the user message);
     - `compacted_log() -> list[str]`;
@@ -187,7 +191,8 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
 - [ ] **Step 1: Write failing tests**
   - `test_keeps_last_six_full`: add 10 steps whose results contain `RESULT-n`. `render()` contains `RESULT-5` through `RESULT-10`, holds the compact one-liners of steps 1–4, and does not contain `RESULT-1`.
   - `test_fits_budget`: 6 steps with 40k-char results. `estimate_tokens(render()) <= budget`; the oldest full results shrink to head+tail before the goal or memory are cut.
-  - `test_goal_and_memory_always_present`: under heavy pressure, the goal text and the memory text are still in `render()`.
+  - `test_goal_and_memory_always_present`: under heavy pressure, the goal text, the memory text and the brief are still in `render()`.
+  - `test_brief_capped`: `cap_brief("x " * 20000)` returns `(text, True)` with `estimate_tokens(text) <= 3000`; a short brief returns `(brief, False)`.
   - `test_repo_map_matches_goal_words`: in a repo with `src/cart/total.ts`, the goal "fix cart total rounding" lists that path.
 - [ ] **Step 2:** Run. Expected: FAIL.
 - [ ] **Step 3:** Implement.
@@ -270,8 +275,8 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
 - Consumes: `client.ask_action`, `Workspace`, `Context`, `memory.*`, `digest.filter_noise`, `task.run_test` (reused
   for running the check under `bash -o pipefail` with a timeout), and v1 `task.failure_score`.
 - Produces:
-  - `RunConfig(goal, check, repo, hints=[], protect=[], steps=30, timeout_s=1200, keep=False, label=None, resume_log=None, answer=None)`
-  - `RunResult(outcome: str, exit_code: int, steps: int, checks: int, seconds: float, usage: Usage, files: list[tuple[str, int, int, bool]], check_summary: str, model_summary: str, question: str | None, log: list[str], diff: str, test_edits: list[str], keep_green: bool)`
+  - `RunConfig(goal, check, repo, brief="", hints=[], protect=[], steps=30, timeout_s=1200, keep=False, label=None, resume_log=None, answer=None)`
+  - `RunResult(outcome: str, exit_code: int, steps: int, checks: int, seconds: float, usage: Usage, files: list[tuple[str, int, int, bool]], check_summary: str, model_summary: str, question: str | None, log: list[str], diff: str, test_edits: list[str], keep_green: bool, brief_tokens: int, brief_cut: bool)`
     - `outcome` is one of `green`, `red`, `ask`, `server_down`;
     - each `files` entry is (path, added, removed, is_new).
   - `run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWriter()) -> RunResult`.
@@ -301,7 +306,7 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
   - `test_check_timeout` (Review Focus 3): the check is `sleep 30` and `timeout_s=2`. Outcome `red`, the summary says "timed out", and it returns in under 5 s.
   - `test_sigterm_restores` (Review Focus 1): run `le run` in a subprocess with a fake model via `LE_FAKE_SCRIPT=path.json`. Send SIGTERM after the edit step. The file is restored and the lock file is not held.
   - `test_resume_uses_log_and_answer`: `resume_log=["read a.py:1-40"]` and `answer="use cents"` both appear in the first prompt the fake sees.
-  - `test_memory_and_examples_in_prompt`: notes and a similar example are in the first prompt.
+  - `test_memory_and_examples_in_prompt`: notes, a similar example and the brief are in the first prompt. An over-budget brief gives `RunResult.brief_cut == True`.
   - `test_lessons_distilled_after_run`: after a green run, the fake answers the distil call with 2 lessons, and `notes.md` gains 2 lines.
 - [ ] **Step 2:** Run `python3 -m unittest tests.test_agent`. Expected: FAIL.
 - [ ] **Step 3:** Implement. The loop:
@@ -335,6 +340,7 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
 - [ ] **Step 1: Write failing tests**
   - `test_text_green_shape`: the first line matches `^⏺ local-executor: GREEN in \d+ steps \(\d+ checks, .+, \d+k? local tokens\)`. There are lines starting `files:`, `check:`, `model:`, `diff:` and `run:`, ≤ 40 lines in total, and no ANSI escapes.
   - `test_text_red_shape`: shows `RED`, a `last check:` digest of ≤ 10 lines, a `tried:` list of ≤ 10 lines, and `files restored`.
+  - `test_brief_line`: the report has `brief: <n>k/3k tokens` and, when cut, `⚠ brief cut at 3k tokens — keep it shorter`.
   - `test_test_edits_flagged`: a result with `test_edits=["src/b.test.ts"]` has a line starting `⚠ test files edited:`.
   - `test_ask_shape`: shows `NEEDS ANSWER`, the question, and `le run --resume <id> --answer "..."`.
   - `test_json_roundtrip`: `json.loads(render_json(...))` has the keys `run_id, outcome, exit_code, files, check, summary, question, diff_path, test_edits`.
@@ -353,7 +359,7 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
 **Interfaces:**
 - Consumes: `agent.run`, `report.*`, `server.*`, `metrics.record`, and the ported `triage`/`digest`/`explore` mains.
 - Produces these subcommands:
-  - `le run`, with the flags from the spec: `--file --protect --repo --steps --timeout --wait --keep --label --json --resume --answer`;
+  - `le run`, with the flags from the spec: `--brief (TEXT or @file) --file --protect --repo --steps --timeout --wait --keep --label --json --resume --answer`;
   - `le triage | digest | explore`, delegating to the ported mains;
   - `le server start|stop|status`;
   - `le stats [--since 7d] [--label X]`;
@@ -449,7 +455,7 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
   - `test_guess_kind`: "rename calc_tax to compute_tax" gives `rename`; "move the hardcoded label to the locale file" gives `i18n`; "fix rounding in cart total" gives `fix`.
   - `test_track_record_hints`: 10 rename rows with 9 green give the hint `delegate`; 6 add-test rows with 1 green give `do it yourself`; 2 fix rows give `no data yet`.
   - `test_text_has_sections_and_is_short`: the output contains `can:`, `cannot:`, `limits:`, `track record:` and `status:`, and is ≤ 30 lines. Outside a repo it has no `repo:` section; inside one, `repo:` shows the notes count and `codegraph: no`.
-  - `test_limits_match_config`: the text contains `48k context`, `30 steps`, `20 min` and `1 task at a time`.
+  - `test_limits_match_config`: the text contains `48k context`, `30 steps`, `20 min`, `1 task at a time` and `brief ≤ 3k tokens`.
   - `test_json_keys`: `can, cannot, limits, track_record, status, repo`.
 - [ ] **Step 2:** Run `python3 -m unittest tests.test_capabilities`. Expected: FAIL.
 - [ ] **Step 3:** Implement. The `can`/`cannot`/`limits` text is built from the same constants as the agent
@@ -522,7 +528,10 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
   - `test_block_replaced_not_duplicated`: running it twice leaves exactly one start marker and keeps the user's other content.
 - [ ] **Step 2:** Run. Expected: FAIL.
 - [ ] **Step 3:** Write `docs/agent-instructions.md`. Its first rule: run `le capabilities` once per session
-  before the first delegation, and again after a red run, then follow its hints. It also carries the spec's skill rules:
+  before the first delegation, and again after a red run, then follow its hints. Second rule: always pass `--brief`.
+  Feed as much relevant project knowledge as you already have, in the shortest form, within 3k tokens: `path:lines — what`,
+  one-line signatures, exact helper and type names, conventions, traps, and what not to touch. Use pointers, not file
+  bodies. Include the spec's example. It also carries the spec's skill rules:
   - what to delegate and what never to;
   - write the failing test first when one is missing;
   - make one call, then review via the report and the `diff:` path;
