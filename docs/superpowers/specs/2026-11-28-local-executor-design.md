@@ -171,6 +171,21 @@ save the user's tokens; the user calls it directly only sometimes. So:
 
   The agent instructions tell the caller to run `le capabilities` once per session before its first
   delegation, and again after a red run.
+- **The caller feeds project knowledge, compressed: `--brief`** (user's request, 2026-11-28). The calling agent
+  usually already knows the project (it has read files, run tests). Re-discovering that costs the local model
+  steps and context, so the caller hands it over: as much relevant knowledge as possible, in the shortest form.
+  `le run … --brief "<text>"` or `--brief @file`, budget **≤ 3k tokens** (over budget: the tool keeps the head,
+  warns in the report "brief cut at 3k tokens", never fails). Always in the prompt, never compacted. The agent
+  instructions teach the format:
+  - facts, not prose: `path:line-range — what is there`, one-line signatures, the exact names of helpers and
+    types to use, the conventions that matter for this edit, known traps;
+  - pointers, not file bodies (the model reads the lines itself); a short snippet only when it is the pattern to
+    copy;
+  - what NOT to touch.
+
+  Example: `src/cart/total.ts:10-42 — total(items): number, sums price*qty · money is integer cents, format with
+  fmtMoney (src/lib/money.ts:5) · tests: vitest, fixtures in src/cart/__fixtures__ · don't touch tax.ts`.
+  `le capabilities` states the budget, and the report says how much of it was used.
 - **Watching it work: `le visualize`** (user's request, 2026-11-28). Callers are AIs, so progress normally
   lands only in their context. Every run therefore writes an event stream (`runs/<id>/events.jsonl`: run start
   with goal/check/repo/caller, queued, server starting, baseline, each model action with its note, tool result,
