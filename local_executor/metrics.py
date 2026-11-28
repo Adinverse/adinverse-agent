@@ -132,6 +132,8 @@ def stats_rows(rows, sessions_root=None):
     "n/a") when there is no run_id or no session. Rows from before v2 (no run_id/retries) still summarise.
     """
     from . import claude_tokens  # claude_tokens imports this module
+    wanted = [r["run_id"] for r in rows if r.get("outcome") == "green" and r.get("run_id")]
+    sessions = claude_tokens.find_sessions_for_runs(wanted, sessions_root) if wanted and sessions_root else {}
     groups = OrderedDict()
     for r in sorted(rows, key=lambda r: r.get("label") or r.get("repo") or "-"):
         groups.setdefault(r.get("label") or r.get("repo") or "-", []).append(r)
@@ -141,7 +143,7 @@ def stats_rows(rows, sessions_root=None):
         turns = []
         for r in green:
             rid = r.get("run_id")
-            sess = claude_tokens.find_session_for_run(rid, sessions_root) if rid and sessions_root else None
+            sess = sessions.get(rid)
             if sess:
                 c = claude_tokens.delegation_cost(sess, rid, local_rows=[])
                 if c["turns_before_call"] is not None:
