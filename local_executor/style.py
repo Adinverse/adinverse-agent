@@ -47,3 +47,27 @@ def wrap(text: str, width: int, p) -> list:
 
 def header(model: str, label: str, rel: str, p) -> str:
     return f"\n{p.B}{p.ORANGE}✻ {model}{p.X} {p.DIM}· local executor · {label} · {rel}{p.X}"
+
+
+def wrap_text(text: str, width: int) -> list:
+    """Lines of at most `width` chars; words longer than the width are broken, so no character is lost."""
+    out = []
+    for para in str(text).split("\n"):
+        out += textwrap.wrap(para, max(1, width), break_long_words=True, break_on_hyphens=False,
+                             drop_whitespace=True) or [""]
+    return out
+
+
+def feed(text: str, col: int, width: int, indent: str = "    "):
+    """Append streamed `text` to a line already `col` chars wide: returns (output, new_col). Breaks at a space
+    near the right edge or hard at the edge; a new line starts with `indent` (not counted in col)."""
+    out = []
+    for ch in text:
+        if ch == "\n" or (ch == " " and col > width - 16) or col >= width:
+            out.append("\n" + indent)
+            col = 0
+            if ch in "\n ":
+                continue
+        out.append(ch)
+        col += 1
+    return "".join(out), col

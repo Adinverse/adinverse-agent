@@ -52,7 +52,7 @@ def _action_title(action: str, args: dict) -> str:
 
 
 def _box(ev: dict, p, width: int) -> list:
-    bw = min(width, 76)
+    bw = max(24, min(width, 76))
     inner = bw - 4
     rows = []
     frm = f"← from: {ev.get('caller') or '?'}" + (f" · {ev['repo']}" if ev.get("repo") else "")
@@ -62,7 +62,7 @@ def _box(ev: dict, p, width: int) -> list:
             chunks = [para[i:i + inner - len(label)] for i in range(0, max(len(para), 1), max(1, inner - len(label)))]
             for c in chunks:
                 lead = label if first else " " * len(label)
-                rows.append(f"{p.DIM}│{p.X} {(lead + c).ljust(inner)} {p.DIM}│{p.X}")
+                rows.append(f"{p.DIM}│{p.X} {(lead + c)[:inner].ljust(inner)} {p.DIM}│{p.X}")
                 first = False
     title = "─ local-executor "
     top = f"{p.DIM}╭{title}{'─' * (bw - 2 - len(title))}╮{p.X}"
@@ -115,9 +115,8 @@ def render_event(ev: dict, color: bool, width: int, elapsed=None) -> str:
     elif t == "thinking":
         out.append(f"{p.ORANGE}✻{p.X} {p.IT}Thinking…{f' ({int(elapsed)}s)' if elapsed is not None else ''}{p.X}")
     elif t == "stream":
-        for para in str(ev.get("text", "")).split("\n"):
-            for ln in (re.findall(r".{1,%d}(?:\s+|$)" % max(10, width - 6), para) or [""]):
-                out.append(f"{p.DIM}{p.IT}    {ln.rstrip()}{p.X}")
+        for ln in style.wrap_text(ev.get("text", ""), max(10, width - 6)):
+            out.append(f"{p.DIM}{p.IT}    {ln}{p.X}")
     elif t == "action":
         action = ev.get("action")
         if action == "ask":
@@ -196,6 +195,7 @@ class _Screen:
         self.thinking_since = None
         self.drawn = 0
         self.last_queue = 0.0
+        self.col = None  # column of an open streamed line, else None
 
     def _clear(self):
         if self.drawn:
@@ -203,7 +203,7 @@ class _Screen:
             self.drawn = 0
 
     def _bottom(self):
-        if not self.tty:
+        if not self.tty or self.col is not None:  # never draw onto an open streamed line
             return
         lines = []
         if self.thinking_since is not None:
@@ -213,7 +213,7 @@ class _Screen:
             self.state["elapsed"] = time.time() - self.t0
             lines.append(status_line(self.state, self.color))
         if lines:
-            self.out.write("\033[s" + "\n".join(lines) + "\033[u" * 0)
+            self.out.write("\n".join(lines))
             self.drawn = len(lines)
         self.out.flush()
 
@@ -227,21 +227,40 @@ class _Screen:
         elif t == "run_end":
             self.t0 = None
         self._clear()
+        if t == "stream":
+            self._stream(ev)
+            self._bottom()
+            return
+        self._end_stream()
         if t == "thinking":
             self.thinking_since = time.monotonic()
             self.state["step"] = ev.get("n", self.state.get("step"))
             if not self.tty:
                 self.out.write(render_event(ev, self.color, self.width) + "\n")
         else:
-            if t in ("action", "stream", "run_end"):
+            if t in ("action", "run_end"):
                 self.thinking_since = None
             text = render_event(ev, self.color, self.width)
             if text:
                 self.out.write(("\n" if t in SPACED else "") + text + "\n")
         self._bottom()
 
+    def _stream(self, ev: dict):
+        self.thinking_since = None
+        p = style.Palette(self.color)
+        if self.col is None:
+            self.out.write(f"{p.DIM}{p.IT}    ")
+            self.col = 0
+        text, self.col = style.feed(str(ev.get("text", "")), self.col, max(10, self.width - 6))
+        self.out.write(text)
+
+    def _end_stream(self):
+        if self.col is not None:
+            self.out.write(style.Palette(self.color).X + "\n")
+            self.col = None
+
     def tick(self):
-        if self.tty and self.t0 is not None:
+        if self.tty and self.t0 is not None and self.col is None:
             if time.monotonic() - self.last_queue > 2:
                 self.last_queue = time.monotonic()
                 try:
@@ -253,6 +272,7 @@ class _Screen:
 
     def done(self):
         self._clear()
+        self._end_stream()
         self.out.flush()
 
 
@@ -270,14 +290,16 @@ def _render_run(run_id: str, follow: bool, out, tty: bool, color: bool, width: i
     else:
         stream = iter(events.read_events(run_id))
     n = 0
-    for ev in stream:
-        n += 1
-        if ev.get("type") == "run_start" and isinstance(ev.get("pid"), int):
-            pid = ev["pid"]
-        scr.event(ev)
-        if ev.get("type") == "run_end":
-            seen_end = True
-    scr.done()
+    try:
+        for ev in stream:
+            n += 1
+            if ev.get("type") == "run_start" and isinstance(ev.get("pid"), int):
+                pid = ev["pid"]
+            scr.event(ev)
+            if ev.get("type") == "run_end":
+                seen_end = True
+    finally:  # also on Ctrl-C: leave no spinner/status line behind
+        scr.done()
     if n == 0:
         out.write(f"no events for run {run_id}\n")
         return 1
