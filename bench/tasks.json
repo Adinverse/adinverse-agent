@@ -1,0 +1,64 @@
+[
+  {
+    "name": "gw-group-middleware",
+    "from": "MED-5285: add the audit middleware to 8 route groups (api-gateway)",
+    "fixture": "gw-group-middleware",
+    "tool": "task",
+    "task": "Add the audit middleware to these 8 route groups: cashier, pharmacy, lab, radiology, billing, inventory, reports, settings. For each, insert a line `<group>.Use(middlewares.AuditLog())` right after the line that creates the group (`<group> := app.Group(...)`), with the same indentation. Do not touch the health and public groups or any route.",
+    "regions": ["routers/routers.go::func Register::0,60"],
+    "test": "go test ./routers -count=1",
+    "check": "go test ./... -count=1"
+  },
+  {
+    "name": "gw-dedupe-per-route",
+    "from": "MED-5285: remove per-route audit middleware that the group already applies",
+    "fixture": "gw-dedupe-per-route",
+    "tool": "task",
+    "task": "Every audited group already calls `.Use(middlewares.AuditLog())`. Some routes still pass `middlewares.AuditLog(), ` as a per-route argument. Remove that argument from every route; keep the group-level Use lines and everything else unchanged.",
+    "regions": ["routers/routers.go::func Register::0,60"],
+    "test": "go test ./routers -count=1",
+    "check": "go test ./... -count=1"
+  },
+  {
+    "name": "gw-fixture-tab-indent",
+    "from": "MED-5285: insert fields into a tab-indented Go test fixture",
+    "fixture": "gw-fixture-tab-indent",
+    "tool": "task",
+    "task": "In visitFixture: add the field `VisitNumber: \"BL-261110-0001\",` on its own line right after the `OrganizationID: \"org-1\",` line of visitFixture, and add `Note: \"urgent\",` to the item whose Code is \"A1\", right after its Qty line. Do not change patientFixture or the item with Code \"B2\". Indent with tabs like the surrounding lines.",
+    "regions": ["visits/fixtures_test.go::var visitFixture::0,16", "visits/fixtures_test.go::var patientFixture::1,4"],
+    "test": "go test ./visits -count=1",
+    "check": "go test ./... -count=1"
+  },
+  {
+    "name": "fe-i18n-price-min",
+    "from": "MED-4646: i18n for a yup min() message (next-emr medicine-schema.ts)",
+    "fixture": "fe-i18n-price-min",
+    "tool": "exec_edit",
+    "file": "src/medicine-schema.ts",
+    "spec": "Replace `.min(0, 'Price must be at least 0')` with `.min(0, t('price_min', { value: 0 }))`. Keep indentation.",
+    "anchor": "'Price must be at least 0'",
+    "before": 100,
+    "check": "node --experimental-strip-types --no-warnings --test --test-name-pattern='price|unchanged' test/*.test.ts"
+  },
+  {
+    "name": "fe-i18n-expiry",
+    "from": "MED-4646: i18n for two chained yup messages in one edit",
+    "fixture": "fe-i18n-expiry",
+    "tool": "exec_edit",
+    "file": "src/medicine-schema.ts",
+    "spec": "Replace the string literal 'Please select when to receive expiry notifications' with t('expiry_notification_period_required') and 'Please select a valid notification period' with t('expiry_notification_period_invalid'). Do both in one edit: old_str spans from the .required( line through the 'Please select a valid notification period' line. Keep indentation and all other code identical.",
+    "anchor": "'Please select when to receive expiry notifications'",
+    "before": 100,
+    "check": "node --experimental-strip-types --no-warnings --test --test-name-pattern='expiry|unchanged' test/*.test.ts"
+  },
+  {
+    "name": "fe-task-toasts",
+    "from": "MED-4643-style: three toast strings to i18n keys, one with an interpolated value",
+    "fixture": "fe-task-toasts",
+    "tool": "task",
+    "task": "Replace the English toast messages with i18n keys via t(): saved -> t('stock_opname_saved'); submitted -> t('stock_opname_submitted', { count }) (drop the template string); failed -> t('stock_opname_save_failed'). Keep the locked toast and all variants unchanged.",
+    "regions": ["src/stock-opname-toasts.ts::export const stockOpnameToasts::0,6"],
+    "test": "node --experimental-strip-types --no-warnings --test test/*.test.ts",
+    "check": "node --experimental-strip-types --no-warnings --test test/*.test.ts"
+  }
+]

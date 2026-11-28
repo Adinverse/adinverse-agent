@@ -1,0 +1,4 @@
+# file	spec	anchor	before(optional, default 200)
+# Real MED-4646 edits (next-emr), run from the next-emr worktree root.
+src/sections/administrator/inventory-management/new-item/medicine-schema.ts	../bukumed-dev-wiki/tools/local-executor/examples/specs/price-min.txt	'Price must be at least 0'	100
+src/sections/administrator/inventory-management/new-item/medicine-schema.ts	../bukumed-dev-wiki/tools/local-executor/examples/specs/expiry-period.txt	'Please select when to receive expiry notifications'	100
