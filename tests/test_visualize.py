@@ -119,6 +119,39 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(r({"type": "queued"}), "")
         self.assertEqual(r({"type": "weird"}), "")
 
+    def test_wrap_loses_no_characters(self):
+        tok = "".join(chr(97 + i % 26) for i in range(100))
+        out = r({"type": "stream", "text": f"say {tok} now"}, )
+        self.assertEqual("".join(out.split()), "say" + tok + "now")
+        self.assertTrue(all(len(ln) <= W for ln in out.splitlines()))
+
+    def test_box_narrow_width(self):
+        out = visualize.render_event(START, False, 30)
+        top = [ln for ln in out.splitlines() if ln.startswith("╭")][0]
+        self.assertTrue(top.startswith("╭─ local-executor ") and top.endswith("─╮"), top)
+        self.assertIn("╰", out)
+        self.assertTrue(all(len(ln) <= 30 for ln in out.splitlines()[1:]), out)
+
+    def test_stream_chunks_continue_one_line(self):
+        buf = io.StringIO()
+        scr = visualize._Screen(buf, False, False, W)
+        scr.event({"type": "stream", "text": "hel"})
+        scr.event({"type": "stream", "text": "lo world"})
+        scr.done()
+        self.assertEqual([ln.strip() for ln in buf.getvalue().splitlines() if ln.strip()], ["hello world"])
+
+    def test_ctrl_c_clears_bottom_lines(self):
+        class Tty(io.StringIO):
+            pass
+        buf = Tty()
+        scr = visualize._Screen(buf, False, True, W)
+        scr.event(START)
+        self.assertGreater(scr.drawn, 0)
+        scr.done()
+        self.assertEqual(scr.drawn, 0)
+        self.assertTrue(buf.getvalue().endswith("\r\033[K"))
+        self.assertNotIn("\033[s", buf.getvalue())
+
     def test_status_line(self):
         s = visualize.status_line({"step": 5, "steps": 30, "ctx": 14000, "elapsed": 48, "queue": 0}, False)
         self.assertEqual(s, "✻ step 5/30 · ctx 14k/48k · 48s · queue 0")
