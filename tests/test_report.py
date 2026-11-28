@@ -20,6 +20,7 @@ def result(**kw) -> RunResult:
     return RunResult(**base)
 
 
+RID = "20261128-101010-abcd"
 RED = dict(outcome="red", exit_code=1, check_summary="red: 2 failed\n" + "\n".join(f"FAIL: case{i}" for i in range(14)),
            log=[f"step {i}: tried thing {i}" for i in range(15)], keep_green=False)
 
@@ -36,7 +37,7 @@ class ReportTest(unittest.TestCase):
         self.assertRegex(report.new_run_id(), r"^\d{8}-\d{6}-[0-9a-f]{4}$")
 
     def test_text_green_shape(self):
-        text = report.render_text("rid", result())
+        text = report.render_text(RID, result())
         lines = text.splitlines()
         self.assertRegex(lines[0], r"^⏺ adin: GREEN in \d+ steps \(\d+ checks, .+, \d+k? local tokens\)")
         for prefix in ("files:", "check:", "model:", "diff:", "run:"):
@@ -45,7 +46,7 @@ class ReportTest(unittest.TestCase):
         self.assertNotIn("\x1b", text)
 
     def test_text_red_shape(self):
-        text = report.render_text("rid", result(**RED))
+        text = report.render_text(RID, result(**RED))
         lines = text.splitlines()
         self.assertIn("RED", lines[0])
         i = lines.index("last check:")
@@ -62,49 +63,75 @@ class ReportTest(unittest.TestCase):
         self.assertLessEqual(len(lines), 40)
 
     def test_red_with_keep_does_not_claim_restored(self):
-        text = report.render_text("rid", result(**RED), keep=True)
+        text = report.render_text(RID, result(**RED, kept=True))
         self.assertNotIn("files restored", text)
         self.assertIn("edits kept", text)
 
     def test_unrestored_replaces_restored(self):
-        text = report.render_text("rid", result(**RED, unrestored=["src/a.py", "b.txt"]))
+        text = report.render_text(RID, result(**RED, unrestored=["src/a.py", "b.txt"]))
         self.assertIn("⚠ not restored: src/a.py, b.txt", text)
         self.assertNotIn("files restored", text)
-        self.assertEqual(json.loads(report.render_json("rid", result(**RED, unrestored=["x"])))["restored"], False)
+        self.assertEqual(json.loads(report.render_json(RID, result(**RED, unrestored=["x"])))["restored"], False)
 
     def test_brief_line(self):
-        self.assertRegex(report.render_text("rid", result(brief_tokens=2000)), r"brief: 2k/3k tokens")
-        text = report.render_text("rid", result(brief_tokens=3000, brief_cut=True))
+        self.assertRegex(report.render_text(RID, result(brief_tokens=2000)), r"brief: 2k/3k tokens")
+        text = report.render_text(RID, result(brief_tokens=3000, brief_cut=True))
         self.assertIn("⚠ brief cut at 3k tokens — keep it shorter", text)
-        self.assertNotIn("brief cut", report.render_text("rid", result()))
+        self.assertNotIn("brief cut", report.render_text(RID, result()))
 
     def test_test_edits_flagged(self):
-        text = report.render_text("rid", result(test_edits=["src/b.test.ts"]))
+        text = report.render_text(RID, result(test_edits=["src/b.test.ts"]))
         self.assertTrue(any(ln.startswith("⚠ test files edited:") for ln in text.splitlines()))
 
     def test_ask_shape(self):
-        text = report.render_text("rid-1", result(outcome="ask", exit_code=3, question="Which port?"))
+        text = report.render_text("20261128-101010-abcd", result(outcome="ask", exit_code=3, question="Which port?"))
         self.assertIn("NEEDS ANSWER", text)
         self.assertIn("Which port?", text)
-        self.assertIn('adin run --resume rid-1 --answer "..."', text)
+        self.assertIn('adin run --resume 20261128-101010-abcd --answer "..."', text)
 
     def test_json_roundtrip(self):
-        d = json.loads(report.render_json("rid", result(test_edits=["t.py"])))
+        d = json.loads(report.render_json(RID, result(test_edits=["t.py"])))
         for k in ("run_id", "outcome", "exit_code", "files", "check", "summary", "question", "diff_path",
                   "test_edits"):
             self.assertIn(k, d)
-        self.assertEqual(d["run_id"], "rid")
+        self.assertEqual(d["run_id"], RID)
 
     def test_resume_loads_log(self):
-        cfg = RunConfig(goal="fix it", check="pytest -q", repo="/r", hints=["h"], keep=True)
+        cfg = RunConfig(goal="fix it", check="pytest -q", repo="/r", hints=["h"], keep=True, brief="the brief", protect=["p.txt"], steps=9,
+                        timeout_s=77, answer="x")
         res = result(**RED)
-        d = report.save_run("rid", cfg, res)
+        d = report.save_run(RID, cfg, res)
         for name in ("run.json", "diff", "log.txt"):
             self.assertTrue((d / name).is_file())
-        back = report.load_resume("rid")
+        back = report.load_resume(RID)
         self.assertEqual((back.goal, back.check, back.repo, back.hints), ("fix it", "pytest -q", "/r", ["h"]))
+        self.assertEqual((back.brief, back.protect, back.steps, back.timeout_s, back.answer),
+                         ("the brief", ["p.txt"], 9, 77, None))
         self.assertEqual(back.resume_log, res.log)
         self.assertTrue(back.keep)
+
+
+    def test_trim_drops_tried_first_and_keeps_warnings(self):
+        res = result(**{**RED, "log": [f"step {i}" for i in range(500)]}, test_edits=[f"t{i}.py" for i in range(40)],
+                     files=[(f"f{i}.py", 1, 1, False) for i in range(300)], brief_cut=True, unrestored=["u.py"])
+        lines = report.render_text(RID, res).splitlines()
+        self.assertLessEqual(len(lines), 40)
+        for prefix in ("⚠ test files edited:", "⚠ brief cut", "⚠ not restored:", "brief:", "diff:", "run:", "model:"):
+            self.assertTrue(any(ln.startswith(prefix) for ln in lines), prefix)
+
+    def test_paths_are_one_line_and_no_escapes(self):
+        res = result(files=[("a\nb\x1b[31m.py", 1, 1, False)], test_edits=["t\n.py"], model_summary="")
+        text = report.render_text(RID, res)
+        self.assertNotIn("\x1b", text)
+        self.assertIn("model: -", text)
+        self.assertNotIn("a\nb", text)
+
+    def test_bad_run_id_rejected(self):
+        for bad in ("../x", "rid", "20261128-101010-ABCD"):
+            with self.assertRaises(ValueError):
+                report.load_resume(bad)
+            with self.assertRaises(ValueError):
+                report.save_run(bad, RunConfig(goal="g", check="c", repo="/r"), result())
 
 
 if __name__ == "__main__":

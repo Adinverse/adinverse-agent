@@ -77,6 +77,7 @@ class RunResult:
     brief_tokens: int
     brief_cut: bool
     unrestored: List[str] = field(default_factory=list)  # paths restore could not put back (RestoreIncomplete)
+    kept: bool = False  # cfg.keep: a non-green run left its edits on disk
 
 
 # ---------------------------------------------------------------- fake model for the CLI subprocess tests
@@ -562,4 +563,4 @@ def run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWr
                      usage=r.usage, files=r.files, check_summary=check_summary,
                      model_summary=r.model_summary or r.last_note, question=r.question, log=log,
                      diff=r.diff, test_edits=r.test_edits, keep_green=r.keep_green, brief_tokens=r.ctx.brief_tokens,
-                     brief_cut=r.ctx.brief_cut, unrestored=r.unrestored)
+                     brief_cut=r.ctx.brief_cut, unrestored=r.unrestored, kept=cfg.keep)

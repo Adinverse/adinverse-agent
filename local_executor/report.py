@@ -16,6 +16,15 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 HEADLINES = {"green": "GREEN in", "red": "RED after", "ask": "NEEDS ANSWER after", "server_down": "SERVER DOWN after"}
 
 
+RUN_ID = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{4}$")
+
+
+def _check_id(run_id: str) -> str:
+    if not isinstance(run_id, str) or not RUN_ID.match(run_id):
+        raise ValueError(f"bad run id {run_id!r}")
+    return run_id
+
+
 def new_run_id() -> str:
     """Local time stamp plus 4 hex chars: sorts by start time, unique within a second."""
     return f"{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(2)}"
@@ -26,6 +35,7 @@ def _dir(run_id: str) -> Path:
 
 
 def save_run(run_id: str, cfg: RunConfig, res: RunResult) -> Path:
+    _check_id(run_id)
     d = _dir(run_id)
     d.mkdir(parents=True, exist_ok=True)
     meta = {"run_id": run_id, "config": asdict(cfg), "outcome": res.outcome, "exit_code": res.exit_code,
@@ -39,6 +49,7 @@ def save_run(run_id: str, cfg: RunConfig, res: RunResult) -> Path:
 
 
 def load_resume(run_id: str) -> RunConfig:
+    _check_id(run_id)
     f = _dir(run_id) / "run.json"
     if not f.is_file():
         raise FileNotFoundError(f"no saved run {run_id!r} under {f.parent.parent}")
@@ -67,60 +78,63 @@ def _one(text: str, n: int = 200) -> str:
 
 def _file(f) -> str:
     path, added, removed, created = f
-    s = f"{path} +{added} -{removed}"
+    s = f"{_one(path, 120)} +{added} -{removed}"
     return s + " (new)" if created else s
 
 
-def render_text(run_id: str, res: RunResult, keep: bool = False) -> str:
-    """Fixed-shape report, at most 40 lines, no colour. `keep`: the run was told to keep red edits."""
+def render_text(run_id: str, res: RunResult) -> str:
+    """Fixed-shape report, at most 40 lines, no colour. Warnings, brief, diff and run lines are never trimmed."""
     tokens = sum(res.usage[:2])
-    out = [f"⏺ {CMD}: {HEADLINES.get(res.outcome, res.outcome.upper() + ' after')} {res.steps} steps "
-           f"({res.checks} checks, {_dur(res.seconds)}, {f'{round(tokens / 1000)}k' if tokens >= 1000 else tokens} local tokens)"]
+    head = [f"⏺ {CMD}: {HEADLINES.get(res.outcome, res.outcome.upper() + ' after')} {res.steps} steps "
+            f"({res.checks} checks, {_dur(res.seconds)}, {f'{round(tokens / 1000)}k' if tokens >= 1000 else tokens} local tokens)"]
     if res.files:
         shown = ", ".join(_file(f) for f in res.files[:8])
-        out.append(f"files: {shown}" + (f" (+{len(res.files) - 8} more)" if len(res.files) > 8 else ""))
+        head.append(f"files: {shown}" + (f" (+{len(res.files) - 8} more)" if len(res.files) > 8 else ""))
     else:
-        out.append("files: none changed")
+        head.append("files: none changed")
     cs = [ln for ln in (res.check_summary or "").splitlines() if ln.strip()]
-    out.append(f"check: {_one(cs[0]) if cs else 'not run'}")
-    if res.outcome == "red" and len(cs) > 1:
-        out.append("last check:")
-        out += [f"  {_one(ln, 160)}" for ln in cs[1:][-10:]]
-    if res.model_summary:
-        out.append(f"model: {_one(res.model_summary)}")
+    head.append(f"check: {_one(cs[0]) if cs else 'not run'}")
+    last = [f"  {_one(ln, 160)}" for ln in cs[1:][-10:]] if res.outcome == "red" else []
+    head.append(f"model: {_one(res.model_summary) or '-'}")
     if res.outcome == "ask" and res.question:
-        out.append(f"question: {_one(res.question, 400)}")
+        head.append(f"question: {_one(res.question, 400)}")
+    tried = []
     if res.outcome in ("red", "server_down"):
-        tried = [ln for ln in res.log if ln.strip()][-10:]
-        if tried:
-            out.append("tried:")
-            out += [f"  {_one(ln, 160)}" for ln in tried]
+        tried = [f"  {_one(ln, 160)}" for ln in res.log if ln.strip()][-10:]
+    tail = []
     if res.test_edits:
-        out.append(f"⚠ test files edited: {', '.join(res.test_edits)}")
-    out.append(f"brief: {_k(res.brief_tokens)}/3k tokens")
+        tail.append(f"⚠ test files edited: {', '.join(_one(t, 120) for t in res.test_edits)}")
+    tail.append(f"brief: {_k(res.brief_tokens)}/3k tokens")
     if res.brief_cut:
-        out.append("⚠ brief cut at 3k tokens — keep it shorter")
+        tail.append("⚠ brief cut at 3k tokens — keep it shorter")
     if res.outcome != "green":
         if res.unrestored:
-            out.append(f"⚠ not restored: {', '.join(res.unrestored)}")
-        elif keep:
-            out.append("edits kept (--keep)")
+            tail.append(f"⚠ not restored: {', '.join(_one(u, 120) for u in res.unrestored)}")
+        elif res.kept:
+            tail.append("edits kept (--keep)")
         elif res.files:
-            out.append("files restored")
+            tail.append("files restored")
     d = _dir(run_id)
-    lines = len((res.diff or "").splitlines())
-    out.append(f"diff: {d / 'diff'} ({lines} lines)")
+    tail.append(f"diff: {d / 'diff'} ({len((res.diff or '').splitlines())} lines)")
     if res.outcome == "ask":
-        out.append(f'run: {CMD} run --resume {run_id} --answer "..."')
+        tail.append(f'run: {CMD} run --resume {run_id} --answer "..."')
     else:
-        out.append(f"run: {run_id} ({d})")
-    out = [ANSI.sub("", ln) for ln in out]
-    if len(out) > MAX_LINES:
-        out = out[:MAX_LINES - 1] + [out[-1]]
-    return "\n".join(out)
+        tail.append(f"run: {run_id} ({d})")
+
+    def build():
+        return (head + (["last check:"] + last if last else []) + (["tried:"] + tried if tried else []) + tail)
+
+    while len(build()) > MAX_LINES and tried:  # tried lines go first, then older digest lines
+        tried.pop(0)
+    while len(build()) > MAX_LINES and last:
+        last.pop(0)
+    out = build()
+    if len(out) > MAX_LINES:  # still too long: shorten the head, never the tail
+        out = out[:MAX_LINES - len(tail)] + tail
+    return "\n".join(ANSI.sub("", ln).replace("\x1b", "") for ln in out)
 
 
-def render_json(run_id: str, res: RunResult, keep: bool = False) -> str:
+def render_json(run_id: str, res: RunResult) -> str:
     return json.dumps({
         "run_id": run_id, "outcome": res.outcome, "exit_code": res.exit_code, "steps": res.steps,
         "checks": res.checks, "seconds": res.seconds, "local_tokens": sum(res.usage[:2]),
@@ -129,5 +143,5 @@ def render_json(run_id: str, res: RunResult, keep: bool = False) -> str:
         "check_detail": res.check_summary, "summary": res.model_summary, "question": res.question,
         "diff_path": str(_dir(run_id) / "diff"), "test_edits": res.test_edits,
         "brief_tokens": res.brief_tokens, "brief_cut": res.brief_cut, "unrestored": res.unrestored,
-        "restored": res.outcome != "green" and not keep and not res.unrestored,
+        "restored": res.outcome != "green" and not res.kept and not res.unrestored,
     }, ensure_ascii=False)
