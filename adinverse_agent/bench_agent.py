@@ -152,8 +152,9 @@ def main(argv=None) -> int:
 
     def on_term(signum, frame):  # `adin stop --force`: unwind so the temp dir is removed and the lock released
         raise KeyboardInterrupt(f"signal {signum}")
+    prev = None
     if threading.current_thread() is threading.main_thread():
-        signal.signal(signal.SIGTERM, on_term)
+        prev = signal.signal(signal.SIGTERM, on_term)
     try:
         with server.gpu_lock(1800, run_id="bench"):
             t0 = time.monotonic()
@@ -173,6 +174,8 @@ def main(argv=None) -> int:
         print("adin bench: interrupted", file=sys.stderr)
         return 130
     finally:
+        if prev is not None:
+            signal.signal(signal.SIGTERM, prev)
         shutil.rmtree(tmp, ignore_errors=True)
     if a.json:
         print(json.dumps({"server_ready_s": start_s, "runs": rows}))

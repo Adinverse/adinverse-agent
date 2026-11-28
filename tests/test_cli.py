@@ -520,25 +520,91 @@ class TestStop(CliCase):
         self.assertIsNone(job.poll())
         self.assertIsNone(self.dummy.poll())
 
-    def test_waiter_wins_the_lock_after_force(self):
-        self.fake_server()
-        job = self.fake_job("run", self.HOLD % "r-first")
-        waiter = subprocess.Popen(
-            [sys.executable, "-c", "import time\nfrom adinverse_agent import server\n"
-             "with server.gpu_lock(60, run_id='r-waiter'):\n time.sleep(60)"],
-            env=self.env, cwd=ROOT)
-        self.addCleanup(lambda: (waiter.kill(), waiter.wait()))
-        deadline = time.time() + 10
+    def queue_waiter(self):
+        """A real `adin run` queued behind the held lock (fake model script: it must never get to run)."""
+        p = subprocess.Popen([sys.executable, ADIN, "run", "x", "--check", "true", "--wait", "60s"],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.script([EDIT]),
+                             cwd=self.repo)
+        self.addCleanup(lambda: (p.poll() is None and p.kill(), p.wait(), p.stdout.close(), p.stderr.close()))
         qf = self.home / "gpu.queue"
+        deadline = time.time() + 15
         while time.time() < deadline and not (qf.is_file() and qf.read_text().split()):
             time.sleep(0.05)
         self.assertTrue(qf.read_text().split(), "waiter never queued")
+        self.assertIn(":", qf.read_text())  # pid:start
+        return p
+
+    def test_force_cancels_queued_runs_and_stops_the_server(self):
+        self.fake_server()
+        job = self.fake_job("run", self.HOLD % "r-first")
+        waiter = self.queue_waiter()
         r = self.adin("stop", "--force")
-        self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
-        self.assertIn("queued run took over", r.stdout)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("cancelled 1 queued run(s) (nothing was changed)", r.stdout)
+        out, err = waiter.communicate(timeout=10)
+        self.assertEqual(waiter.returncode, 130, err)
+        self.assertIn("nothing was changed", out)
+        self.assertNotIn("Traceback", err)
         self.assertIsNotNone(job.wait(timeout=5))
+        self.assertIsNotNone(self.dummy.wait(timeout=5))
+        self.assertEqual((self.repo / "calc.py").read_text(), BROKEN)
+
+    def test_start_time_mismatch_is_not_signalled(self):
+        self.fake_server()
+        job = self.fake_job("run", self.HOLD % "r-reused")
+        hf = self.home / "gpu.holder"
+        h = json.loads(hf.read_text())
+        h["start"] = "1"  # as if the pid had been reused
+        hf.write_text(json.dumps(h))
+        r = self.adin("stop", "--force")
+        self.assertEqual(r.returncode, 5, r.stdout)
+        self.assertIn("not a verified adin run", r.stdout)
+        self.assertIsNone(job.poll())
         self.assertIsNone(self.dummy.poll())
-        self.assertIsNone(waiter.poll())
+
+    def test_python_dash_m_server_stop_uses_the_same_path(self):
+        self.fake_server()
+        job = self.fake_job("run", self.HOLD % "r-m")
+        cmd = [sys.executable, "-m", "adinverse_agent.server", "stop"]
+        r = subprocess.run(cmd, capture_output=True, text=True, env=self.env, cwd=ROOT, timeout=30)
+        self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+        self.assertIn("a run is using the model", r.stdout)
+        r = subprocess.run(cmd + ["--force"], capture_output=True, text=True, env=self.env, cwd=ROOT, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIsNotNone(job.wait(timeout=5))
+        self.assertIsNotNone(self.dummy.wait(timeout=5))
+
+    def test_new_arrival_after_the_signals_takes_over(self):
+        # unit-level: the lock cannot be had after the holder is gone -> exit 5, server left running
+        from unittest import mock
+        from adinverse_agent import server
+        with mock.patch.object(server, "_server_pid", return_value=1), \
+                mock.patch.object(server, "_locked", return_value=True), \
+                mock.patch.object(server, "holder", return_value={"pid": 99999999, "run_id": "r", "start": "1"}), \
+                mock.patch.object(server, "_verified", return_value=True), \
+                mock.patch.object(server, "queued_entries", return_value=[]), \
+                mock.patch.object(server.os, "kill"), mock.patch.object(server, "_wait_gone", return_value=True), \
+                mock.patch.object(server, "_stop_under_lock", return_value=False), \
+                mock.patch.object(server, "queued", return_value=1):
+            code, msg = server.stop_on_demand(True)
+        self.assertEqual(code, 5)
+        self.assertIn("took over", msg)
+
+    def test_holder_changed_between_read_and_signal(self):
+        from unittest import mock
+        from adinverse_agent import server
+        h1 = {"pid": 4242, "run_id": "a", "start": "1"}
+        h2 = {"pid": 4243, "run_id": "b", "start": "2"}
+        with mock.patch.object(server, "_server_pid", return_value=1), \
+                mock.patch.object(server, "_locked", return_value=True), \
+                mock.patch.object(server, "holder", side_effect=[h1, h2]), \
+                mock.patch.object(server, "_verified", return_value=True), \
+                mock.patch.object(server, "queued_entries", return_value=[]), \
+                mock.patch.object(server.os, "kill") as kill:
+            code, msg = server.stop_on_demand(True)
+        self.assertEqual(code, 5)
+        self.assertIn("changed meanwhile", msg)
+        kill.assert_not_called()
 
 
 if __name__ == "__main__":

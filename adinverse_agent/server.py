@@ -89,36 +89,49 @@ def _live(pid: int) -> bool:
 
 @contextlib.contextmanager
 def _queue_file():
-    """The queue file under its own flock; yields a function to read/replace the pid list."""
+    """The queue file under its own flock; yields (pids, entries, save). Lines are `pid:start` (old files: `pid`)."""
     with open(paths.home() / "gpu.queue", "a+") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
 
-        def pids():
+        def entries():
             f.seek(0)
-            return [int(x) for x in f.read().split() if x.isdigit()]
+            out = []
+            for tok in f.read().split():
+                pid, _, start = tok.partition(":")
+                if pid.isdigit():
+                    out.append((int(pid), start or None))
+            return out
+
+        def pids():
+            return [p for p, _ in entries()]
 
         def save(items):
             f.seek(0)
             f.truncate()
-            f.write("".join(f"{p}\n" for p in items))
+            f.write("".join(f"{p}:{st}\n" if st else f"{p}\n" for p, st in items))
             f.flush()
-        yield pids, save
+        yield pids, entries, save
 
 
 def _enqueue(pid: int) -> None:
-    with _queue_file() as (pids, save):
-        save([p for p in pids() if _live(p) and p != pid] + [pid])
+    with _queue_file() as (pids, entries, save):
+        save([(p, st) for p, st in entries() if _live(p) and p != pid] + [(pid, _start_time(pid))])
 
 
 def _dequeue(pid: int) -> None:
-    with _queue_file() as (pids, save):
-        save([p for p in pids() if p != pid])
+    with _queue_file() as (pids, entries, save):
+        save([(p, st) for p, st in entries() if p != pid])
 
 
 def queued() -> int:
     """Live processes waiting for the GPU lock."""
-    with _queue_file() as (pids, _):
+    with _queue_file() as (pids, _, _):
         return sum(1 for p in set(pids()) if _live(p))
+
+
+def queued_entries() -> list[dict]:
+    with _queue_file() as (_, entries, _):
+        return [{"pid": p, "start": st} for p, st in entries() if p != os.getpid() and _alive(p)]
 
 
 @contextlib.contextmanager
@@ -188,13 +201,13 @@ def _start_time(pid: int) -> str | None:
 
 
 def _is_adin_job(pid: int) -> bool:
-    """argv has an element ending in /adin (or adinverse_agent) plus `run` or `bench`. A bare "adin" substring is
-    not enough: the home directory is /home/adin."""
+    """argv has an element whose basename is adin (or adinverse_agent) plus `run` or `bench`. Never a substring
+    match: the home directory is /home/adin."""
     try:
         argv = [a.decode(errors="replace") for a in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if a]
     except OSError:
         return False
-    return (any(a.endswith("/adin") or a.endswith("adinverse_agent") for a in argv[1:])
+    return (any(os.path.basename(a) in ("adin", "adinverse_agent") for a in argv[1:])
             and any(a in ("run", "bench") for a in argv[1:]))
 
 
@@ -439,22 +452,30 @@ def stop_on_demand(force: bool = False, wait_s: float | None = None, lock_wait: 
     pid, rid = int(h["pid"]), h.get("run_id") or "?"
     if not _verified(h):
         return 5, f"adin: lock holder pid {pid} is not a verified adin run/bench; left alone, server not stopped{qnote}"
+    waiters = [w for w in queued_entries() if w["start"] and _start_time(w["pid"]) == w["start"]
+               and _is_adin_job(w["pid"])]
     if holder() != h:  # changed between the read and the signal
         return 5, f"adin: the lock holder changed meanwhile; nothing signalled, run adin stop --force again{qnote}"
+    for w in waiters:  # waiters have touched nothing: cancel them first so none takes the lock
+        try:
+            os.kill(w["pid"], signal.SIGTERM)
+        except OSError:
+            pass
     try:
         os.kill(pid, signal.SIGTERM)
     except OSError:
         pass
+    for w in waiters:
+        _wait_gone(w["pid"], wait_s)
     if not _wait_gone(pid, wait_s):
-        return 5, (f"adin: run {rid} (pid {pid}) did not exit within {int(wait_s)}s; it may still be restoring its "
+        return 5, (f"adin: run {rid} (pid {pid}) did not exit within {wait_s:g}s; it may still be restoring its "
                    f"files; the server was NOT stopped{qnote}")
-    if queued():
-        time.sleep(0.5)  # let a waiter that was already polling take the lock first
     if not _stop_under_lock(wait_s, lock_wait):
-        return 5, (f"adin: run {rid} exited, but a queued run took over; server left running -- run adin stop again "
-                   f"({queued()} queued)")
+        return 5, (f"adin: run {rid} exited, but a newly arrived run took over; server left running -- run adin stop "
+                   f"again ({queued()} queued)")
     what = "benchmark" if rid == "bench" else f"run {rid}"
-    return 0, f"adin: {what} exited -- check its report; the server is stopped" + qnote
+    cancelled = f"; cancelled {len(waiters)} queued run(s) (nothing was changed)" if waiters else ""
+    return 0, f"adin: {what} exited -- check its report{cancelled}; the server is stopped"
 
 
 def _server_alive() -> bool:
