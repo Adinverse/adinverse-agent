@@ -1,0 +1,73 @@
+"""Prompt text for the agent loop: the action schema, the system prompt, and the goal/memory blocks."""
+from typing import List, Optional
+
+ACTIONS = ("list", "grep", "read", "edit", "create", "check", "symbols", "done", "ask")
+
+# `note` comes first so the model states its reason before it commits to an action.
+ACTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "note": {"type": "string", "maxLength": 200},
+        "action": {"type": "string", "enum": list(ACTIONS)},
+        "args": {"type": "object"},
+    },
+    "required": ["note", "action", "args"],
+}
+
+EXAMPLE_DIFF_CHARS = 1500
+
+
+def system_prompt(check: str, protected: List[str], symbols: bool, keep_green: bool) -> str:
+    sym = ('- symbols {"query": "Name or question"}: locate a symbol and its call paths (CodeGraph index).\n'
+           if symbols else "")
+    mode = ("- The check already passes at the start: make the change the goal asks for (at least one edit), "
+            "and keep the check green.\n" if keep_green else "")
+    ro = ", ".join(protected) if protected else "(none)"
+    return f"""You are a careful coding agent working inside a git repository. You reach the goal by taking one \
+action per reply. Reply with one JSON object: {{"note": "<one-line reason, max 200 chars>", "action": "<name>", \
+"args": {{...}}}}.
+
+Actions:
+- list {{"path": ".", "depth": 2}}: files under a directory.
+- grep {{"pattern": "<extended regex>", "path": ".", "glob": "*.py"}}: matching lines with line numbers \
+(path and glob are optional).
+- read {{"path": "src/a.py", "start": 1, "end": 120}}: numbered lines (at most 200 per read).
+{sym}- edit {{"path": "src/a.py", "old_str": "...", "new_str": "..."}}: replace old_str with new_str.
+- create {{"path": "src/new_file.py", "content": "..."}}: a new file (use edit for existing files).
+- check {{}}: run the check command `{check}`.
+- done {{"summary": "<one sentence on what you changed>"}}: finish.
+- ask {{"question": "..."}}: one question for the caller, only when the goal stays ambiguous after exploring.
+
+Rules:
+- Exactly one action per reply. Explore with grep/read before editing; never guess what a file contains.
+- old_str must be copied exactly from the current file (without the line-number prefix) and match exactly \
+once; add surrounding lines to make it unique. Keep edits small.
+- done is accepted only after a green check that ran after your last edit.
+{mode}- A check that is worse than the best so far rolls your edits back to that best point; you are told when.
+- The same failure on three checks in a row ends the run, so change approach instead of repeating yourself.
+- Read-only (the check reads them; change the code, not these): {ro}.
+- Secrets are denied for read and write: .git/, .env* (except .env.example), *.pem, *.key, id_rsa*, \
+id_ed25519*, credentials*, and the globs in .adin/deny. Do not try to work around a denied path."""
+
+
+def goal_block(goal: str, resume_log: Optional[List[str]], answer: Optional[str]) -> str:
+    out = goal
+    if resume_log:
+        out += ("\n\n# Earlier attempt (resumed; its edits were undone, these are notes of what it did)\n"
+                + "\n".join(f"- {ln}" for ln in resume_log))
+    if answer:
+        out += f"\n\n# Answer from the caller to your question\n{answer}"
+    return out
+
+
+def memory_block(notes: str, examples: List[dict]) -> str:
+    parts = []
+    if notes:
+        parts.append(f"Notes from earlier runs in this repo:\n{notes}")
+    for ex in examples:
+        diff = ex.get("diff", "")
+        if len(diff) > EXAMPLE_DIFF_CHARS:
+            diff = diff[:EXAMPLE_DIFF_CHARS] + "\n… cut"
+        parts.append(f"A similar past change that went green (goal: {ex.get('goal', '')}; files: "
+                     f"{', '.join(ex.get('files', []))}):\n{diff}")
+    return "\n\n".join(parts)

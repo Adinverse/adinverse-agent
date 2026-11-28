@@ -100,6 +100,7 @@ le explore "<question>" --repo DIR      # ported
 le server start|stop|status
 le stats [--since 7d]                   # local tokens, outcomes, per label
 le capabilities [--json]                # what it can do, measured track record, status (for the calling AI)
+le visualize [--last | --run ID]        # watch runs live, Claude Code style (for the user)
 ```
 
 `--repo` defaults to the git root of the current directory. Exit codes: 0 green, 1 gave up red (files
@@ -170,6 +171,36 @@ save the user's tokens; the user calls it directly only sometimes. So:
 
   The agent instructions tell the caller to run `le capabilities` once per session before its first
   delegation, and again after a red run.
+- **The caller feeds project knowledge, compressed: `--brief`** (user's request, 2026-11-28). The calling agent
+  usually already knows the project (it has read files, run tests). Re-discovering that costs the local model
+  steps and context, so the caller hands it over: as much relevant knowledge as possible, in the shortest form.
+  `le run … --brief "<text>"` or `--brief @file`, budget **≤ 3k tokens** (over budget: the tool keeps the head,
+  warns in the report "brief cut at 3k tokens", never fails). Always in the prompt, never compacted. The agent
+  instructions teach the format:
+  - facts, not prose: `path:line-range — what is there`, one-line signatures, the exact names of helpers and
+    types to use, the conventions that matter for this edit, known traps;
+  - pointers, not file bodies (the model reads the lines itself); a short snippet only when it is the pattern to
+    copy;
+  - what NOT to touch.
+
+  Example: `src/cart/total.ts:10-42 — total(items): number, sums price*qty · money is integer cents, format with
+  fmtMoney (src/lib/money.ts:5) · tests: vitest, fixtures in src/cart/__fixtures__ · don't touch tax.ts`.
+  `le capabilities` states the budget, and the report says how much of it was used.
+- **Setup once: `adin init`** (user's request, 2026-11-28; the command is `adin`). In a repo: health checks, creates the
+  per-repo dir (git-excluded), seeds notes deterministically (languages, package manager, test/lint/typecheck commands from
+  manifests, layout, pointers to CLAUDE.md/AGENTS.md/README), optional `--learn` (the local model distils ≤ 10 conventions
+  from those docs) and `--preset NAME`, idempotent, never overwrites user-edited notes; prints the suggested `--check`
+  commands. `adin init --global`: symlink, agent instructions, model/server checks.
+- **Watching it work: `le visualize`** (user's request, 2026-11-28). Callers are AIs, so progress normally
+  lands only in their context. Every run therefore writes an event stream (`runs/<id>/events.jsonl`: run start
+  with goal/check/repo/caller, queued, server starting, baseline, each model action with its note, tool result,
+  edit diff, check result, rollback, ask, run end). `le visualize` renders it live in a terminal, styled like
+  Claude Code and with the same look as v1's `View` that the user watched in a herdr pane during the first pilot
+  (orange `✻ <model> · local executor` header, the model's output streaming live under `✻ Thinking…`, `Read` with
+  numbered lines, `Update` with numbered coloured diff rows and `✓ Applied`). It adds a header box (who ordered it, goal, check), `⏺ Action(args)` lines with `⎿` results, coloured
+  diffs for edits, `✻` model notes, a spinner while the model thinks, and a bottom status line (step n/30,
+  context used/48k, elapsed, queue). With no run in progress it waits for the next one; `--last` / `--run <id>`
+  replay a past run. It only reads the files; it never affects a run.
 - **Server on demand** (Claude's call): `le run` starts the server itself when it is down, and it stops itself
   after 10 idle minutes (user's choice), so no agent has to ask the user to start it and the GPU is freed when unused. If the
   GPU has no room (e.g. a game is running), the start fails fast and `le run` exits 2; the caller then does the
@@ -208,6 +239,13 @@ user can read, edit and delete. Chosen by the user: all three below in v1.
 - **CodeGraph** — when the repo has `.codegraph/`, the model gets an extra action `symbols {query}` that runs
   `codegraph explore "<query>"` and returns capped output, so it locates code by symbol and call path instead of
   wide greps. Repos without it work as before.
+
+Later, not v1: another inference engine. The tool only needs an OpenAI-compatible server with `json_schema`
+(`LE_URL`). colibri (github.com/JustVugg/colibri) fits that (`/v1`, `response_format` json_schema) and runs MoE
+models with experts in RAM or on NVMe. On this PC (16 GB VRAM, 30 GB RAM, ~7 GB free) the models it could run
+(Qwen3.6-35B-A3B ~30 tok/s, Inkling-2-Mini ~40 tok/s) are not clearly better coders than the dense 27B, and the
+big ones need ≥ 54 GB RAM. Add a `colibri` server profile and compare with `le bench` after v1, or when RAM grows.
+(User asked 2026-11-28.)
 
 Later, not v1: after a few hundred green runs, a LoRA on a small model trained on the example bank, on a rented
 GPU.

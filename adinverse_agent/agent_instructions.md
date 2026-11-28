@@ -1,0 +1,51 @@
+# adin: delegate mechanical edits to a local model
+
+`adin` lets a local LLM edit a repo until a check command passes. You pay one call plus one review instead of
+the whole edit loop. Use it for work a command can verify.
+
+## Rules
+
+1. Run `adin capabilities` once per session before the first delegation, and again after a red run. Follow its
+   hints (what is delegable, track record per task kind, server state, brief budget).
+2. Always pass `--brief`. Hand over what you already know, as short as possible, within 3k tokens:
+   - facts, not prose: `path:lines — what is there`, one-line signatures, exact helper and type names;
+   - the conventions that matter for this edit, known traps, what NOT to touch;
+   - pointers, not file bodies; a short snippet only when it is the pattern to copy.
+
+   Example: `--brief "src/cart/total.ts:10-42 — total(items): number, sums price*qty · money is integer cents,
+   format with fmtMoney (src/lib/money.ts:5) · tests: vitest, fixtures in src/cart/__fixtures__ · don't touch tax.ts"`
+   (or `--brief @file`). The report says how much of the budget was used; over budget the tail is cut.
+3. Delegate what a check can verify and that is mechanical or local: small fixes with a known test, a test for
+   given behaviour, renames, i18n keys, repeated edits across files.
+   Never delegate: design, unclear root causes, cross-service work, anything security, PHI or money sensitive.
+4. No failing test yet? Write it first, then `adin run`.
+5. Make one call, then review: read the report and the `diff:` path it prints. Do not re-read every file.
+6. On red (exit 1, files are restored): decide once, retry with a sharper goal or do it yourself. At most one retry.
+   Exit 1 with an `ERROR` line is a tool failure: do it yourself, do not retry.
+7. Exit codes: 0 green. 1 red, files restored. 2 server down or no GPU room: do it yourself. 3 the model asks a
+   question: answer with `adin run --resume <id> --answer "<text>"`. 4 bad args or not a git repo. 5 GPU busy
+   past `--wait`: do it yourself or retry later. 130 interrupted.
+   If the report shows `⚠ not restored: <paths>` (exit 1 or 130), those files still hold the model's edits:
+   `git diff` / `git checkout` them before anything else.
+8. Slow check or big task: run in the background, or pass a short `--wait`. Defaults `--wait 30m` plus
+   `--timeout 20m` can block one call for about 50 minutes.
+9. Never start or stop the server by hand; `adin run` starts it and it stops itself after 10 idle minutes.
+10. Don't edit files in the repo while a run is going. A file changed outside the run is never restored; the report
+    lists it as `⚠ not restored: <path> (changed outside the run)`.
+
+## Commands
+
+```
+adin run "<goal>" --check "<cmd>" --brief "<facts>" [--file PATH ...] [--protect PATH ...] [--repo DIR]
+         [--kind {fix,add-test,rename,i18n,repeated-edit,other}] [--label L]
+         [--steps 30] [--timeout 20m] [--wait 30m] [--keep] [--json] [--resume ID --answer TEXT]
+adin capabilities [--json]      what you can delegate, track record, live status
+adin triage TICKET.md --repo DIR  ticket verdict: local (delegate with adin run) or claude
+adin init [--learn] [--preset NAME]   once per repo: notes, check commands; `adin init --global` for the machine
+adin visualize [--last|--run ID]      the human's live view of a run (you never need it)
+adin digest --cmd "<cmd>" [--repo DIR]   shrink a command's output
+adin explore "<question>" --repo DIR     answer a question about a repo
+```
+
+Pass `--kind` so the track record stays right. The model cannot edit the files named in `--check` or `--protect`, nor secrets (`.env*`, keys). Edits to test
+files are flagged in the report; check them. Per-repo notes live in `<repo>/.adin/`.

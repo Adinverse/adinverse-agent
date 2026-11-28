@@ -46,6 +46,8 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
   - Never `*key*`.
 - Read-only to the model: files named in the check command and every `--protect PATH`.
 - Report ≤ ~40 lines, fixed shape. `--json` prints the same as one object. Progress goes to stderr; colour only on a TTY.
+- Caller brief (`--brief TEXT|@file`): ≤ 3k estimated tokens, always in the prompt, never compacted. When it is over
+  budget, keep the head and add the report warning `brief cut at 3k tokens`; never fail.
 - Notes: `<repo>/.local-executor/notes.md`, ~2k tokens injected, ≤ 3 lessons distilled per run. The dir is added
   to `.git/info/exclude`.
 - Commits end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
@@ -178,7 +180,9 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
 - Produces:
   - `Step = NamedTuple(n: int, action: str, args: dict, result: str, compact: str)`;
   - `estimate_tokens(text: str) -> int` (`ceil(len/3.5)`);
-  - `class Context(goal: str, hints: list[str], repo_map: str, memory: str, budget: int = 49152 - 4096, keep_full: int = 6)`, with:
+  - `cap_brief(text: str, limit: int = 3000) -> tuple[str, bool]`: keeps the head; the bool says whether it was cut;
+  - `class Context(goal: str, hints: list[str], repo_map: str, memory: str, brief: str = "", budget: int = 49152 - 4096, keep_full: int = 6)`, with:
+    - `brief` is placed right after the goal, capped at 3k tokens (via `cap_brief`), and is never compacted;
     - `add(step: Step) -> None`;
     - `render() -> str` (the user message);
     - `compacted_log() -> list[str]`;
@@ -187,7 +191,8 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
 - [ ] **Step 1: Write failing tests**
   - `test_keeps_last_six_full`: add 10 steps whose results contain `RESULT-n`. `render()` contains `RESULT-5` through `RESULT-10`, holds the compact one-liners of steps 1–4, and does not contain `RESULT-1`.
   - `test_fits_budget`: 6 steps with 40k-char results. `estimate_tokens(render()) <= budget`; the oldest full results shrink to head+tail before the goal or memory are cut.
-  - `test_goal_and_memory_always_present`: under heavy pressure, the goal text and the memory text are still in `render()`.
+  - `test_goal_and_memory_always_present`: under heavy pressure, the goal text, the memory text and the brief are still in `render()`.
+  - `test_brief_capped`: `cap_brief("x " * 20000)` returns `(text, True)` with `estimate_tokens(text) <= 3000`; a short brief returns `(brief, False)`.
   - `test_repo_map_matches_goal_words`: in a repo with `src/cart/total.ts`, the goal "fix cart total rounding" lists that path.
 - [ ] **Step 2:** Run. Expected: FAIL.
 - [ ] **Step 3:** Implement.
@@ -222,6 +227,44 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
 - [ ] **Step 4:** Run. Expected: PASS.
 - [ ] **Step 5:** Commit `feat: per-repo notes and example bank`.
 
+### Task 5b: Event stream
+
+**Files:**
+- Create: `local_executor/events.py`
+- Test: `tests/test_events.py`
+
+**Interfaces:**
+- Produces:
+  - `EVENT_TYPES = ("run_start", "queued", "server_starting", "baseline", "thinking", "stream", "action", "result", "edit", "check", "rollback", "ask", "run_end")`
+  - `class EventWriter(run_id: str)` with `emit(type: str, **data) -> None`.
+    - It appends one JSON line to `paths.home()/runs/<id>/events.jsonl`, with `ts` (epoch float), `type` and the data.
+    - It flushes and fsyncs every line.
+    - On `run_start` it writes `paths.home()/current` containing the run id, and on `run_end` it removes that file.
+    - It never raises. An I/O error is swallowed after one stderr warning, because watching must never break a run.
+  - `NullWriter` has the same interface and does nothing.
+  - `read_events(run_id: str) -> list[dict]`
+  - `follow(run_id: str, poll_s: float = 0.2, stop=lambda ev: ev["type"] == "run_end") -> Iterator[dict]`
+  - `latest_run_id() -> str | None`: the newest `runs/*` directory by mtime.
+  - `current_run_id() -> str | None`
+- Event data fields:
+  - `run_start`: `goal, check, repo, hints, kind, caller` (the parent process name plus cwd);
+  - `action`: `n, action, args, note, prompt_tokens, completion_tokens, ctx_tokens, seconds`;
+  - `stream`: `n, text`, the model's output deltas, batched by the agent about every 0.2 s;
+  - `result`: `n, action, ok, summary, detail` (detail ≤ 2,000 chars). For `read` the detail holds the numbered lines that were read;
+  - `edit`: `n, path, diff`;
+  - `check`: `n, green, failures, digest, seconds`;
+  - `run_end`: `outcome, exit_code, steps, checks, seconds, local_tokens, lessons, example_saved`.
+
+- [ ] **Step 1: Write failing tests**
+  - `test_emit_and_read`: emit `run_start`, then `action`, then `run_end`. `read_events` returns 3 dicts in that order, each with `ts`.
+  - `test_current_pointer`: `current_run_id()` equals the id after `run_start`, and is None after `run_end`.
+  - `test_follow_sees_appends`: a thread emits 3 events 0.1 s apart, ending with `run_end`. `follow` yields all 3 and stops.
+  - `test_io_error_never_raises`: with `LE_HOME` pointing at a read-only dir, `emit` does not raise.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run. Expected: PASS.
+- [ ] **Step 5:** Commit `feat: run event stream`.
+
 ### Task 6: The agent loop
 
 **Files:**
@@ -232,11 +275,18 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
 - Consumes: `client.ask_action`, `Workspace`, `Context`, `memory.*`, `digest.filter_noise`, `task.run_test` (reused
   for running the check under `bash -o pipefail` with a timeout), and v1 `task.failure_score`.
 - Produces:
-  - `RunConfig(goal, check, repo, hints=[], protect=[], steps=30, timeout_s=1200, keep=False, label=None, resume_log=None, answer=None)`
-  - `RunResult(outcome: str, exit_code: int, steps: int, checks: int, seconds: float, usage: Usage, files: list[tuple[str, int, int, bool]], check_summary: str, model_summary: str, question: str | None, log: list[str], diff: str, test_edits: list[str], keep_green: bool)`
+  - `RunConfig(goal, check, repo, brief="", hints=[], protect=[], steps=30, timeout_s=1200, keep=False, label=None, resume_log=None, answer=None)`
+  - `RunResult(outcome: str, exit_code: int, steps: int, checks: int, seconds: float, usage: Usage, files: list[tuple[str, int, int, bool]], check_summary: str, model_summary: str, question: str | None, log: list[str], diff: str, test_edits: list[str], keep_green: bool, brief_tokens: int, brief_cut: bool)`
     - `outcome` is one of `green`, `red`, `ask`, `server_down`;
     - each `files` entry is (path, added, removed, is_new).
-  - `run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic) -> RunResult`
+  - `run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWriter()) -> RunResult`.
+    - It emits the Task 5b events at each point: `run_start`, `baseline`, then per step `thinking` (before the
+      model call), `action`, `result`/`edit`/`check`/`rollback`, plus `ask` and `run_end`.
+    - The CLI (Task 8) passes `EventWriter(run_id)`, and emits `queued`/`server_starting` itself.
+    - `client.ask_action` gains `on_delta: Callable[[str], None] | None = None`, called with each streamed content
+      or reasoning delta. This change is additive. The agent batches the deltas into `stream` events.
+    - Add the test `test_events_emitted`: a green fake run emits `run_start` first and `run_end` last with
+      `outcome="green"`, and there is one `edit` event carrying a diff.
   - `ACTION_SCHEMA: dict` with:
     - `action` ∈ {list, grep, read, edit, create, check, symbols, done, ask};
     - `args` (an object);
@@ -256,7 +306,7 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
   - `test_check_timeout` (Review Focus 3): the check is `sleep 30` and `timeout_s=2`. Outcome `red`, the summary says "timed out", and it returns in under 5 s.
   - `test_sigterm_restores` (Review Focus 1): run `le run` in a subprocess with a fake model via `LE_FAKE_SCRIPT=path.json`. Send SIGTERM after the edit step. The file is restored and the lock file is not held.
   - `test_resume_uses_log_and_answer`: `resume_log=["read a.py:1-40"]` and `answer="use cents"` both appear in the first prompt the fake sees.
-  - `test_memory_and_examples_in_prompt`: notes and a similar example are in the first prompt.
+  - `test_memory_and_examples_in_prompt`: notes, a similar example and the brief are in the first prompt. An over-budget brief gives `RunResult.brief_cut == True`.
   - `test_lessons_distilled_after_run`: after a green run, the fake answers the distil call with 2 lessons, and `notes.md` gains 2 lines.
 - [ ] **Step 2:** Run `python3 -m unittest tests.test_agent`. Expected: FAIL.
 - [ ] **Step 3:** Implement. The loop:
@@ -290,6 +340,7 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
 - [ ] **Step 1: Write failing tests**
   - `test_text_green_shape`: the first line matches `^⏺ local-executor: GREEN in \d+ steps \(\d+ checks, .+, \d+k? local tokens\)`. There are lines starting `files:`, `check:`, `model:`, `diff:` and `run:`, ≤ 40 lines in total, and no ANSI escapes.
   - `test_text_red_shape`: shows `RED`, a `last check:` digest of ≤ 10 lines, a `tried:` list of ≤ 10 lines, and `files restored`.
+  - `test_brief_line`: the report has `brief: <n>k/3k tokens` and, when cut, `⚠ brief cut at 3k tokens — keep it shorter`.
   - `test_test_edits_flagged`: a result with `test_edits=["src/b.test.ts"]` has a line starting `⚠ test files edited:`.
   - `test_ask_shape`: shows `NEEDS ANSWER`, the question, and `le run --resume <id> --answer "..."`.
   - `test_json_roundtrip`: `json.loads(render_json(...))` has the keys `run_id, outcome, exit_code, files, check, summary, question, diff_path, test_edits`.
@@ -308,7 +359,7 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
 **Interfaces:**
 - Consumes: `agent.run`, `report.*`, `server.*`, `metrics.record`, and the ported `triage`/`digest`/`explore` mains.
 - Produces these subcommands:
-  - `le run`, with the flags from the spec: `--file --protect --repo --steps --timeout --wait --keep --label --json --resume --answer`;
+  - `le run`, with the flags from the spec: `--brief (TEXT or @file) --file --protect --repo --steps --timeout --wait --keep --label --json --resume --answer`;
   - `le triage | digest | explore`, delegating to the ported mains;
   - `le server start|stop|status`;
   - `le stats [--since 7d] [--label X]`;
@@ -404,13 +455,98 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
   - `test_guess_kind`: "rename calc_tax to compute_tax" gives `rename`; "move the hardcoded label to the locale file" gives `i18n`; "fix rounding in cart total" gives `fix`.
   - `test_track_record_hints`: 10 rename rows with 9 green give the hint `delegate`; 6 add-test rows with 1 green give `do it yourself`; 2 fix rows give `no data yet`.
   - `test_text_has_sections_and_is_short`: the output contains `can:`, `cannot:`, `limits:`, `track record:` and `status:`, and is ≤ 30 lines. Outside a repo it has no `repo:` section; inside one, `repo:` shows the notes count and `codegraph: no`.
-  - `test_limits_match_config`: the text contains `48k context`, `30 steps`, `20 min` and `1 task at a time`.
+  - `test_limits_match_config`: the text contains `48k context`, `30 steps`, `20 min`, `1 task at a time` and `brief ≤ 3k tokens`.
   - `test_json_keys`: `can, cannot, limits, track_record, status, repo`.
 - [ ] **Step 2:** Run `python3 -m unittest tests.test_capabilities`. Expected: FAIL.
 - [ ] **Step 3:** Implement. The `can`/`cannot`/`limits` text is built from the same constants as the agent
   (steps, timeout, context) so it cannot drift. `le run --kind` overrides `guess_kind`.
 - [ ] **Step 4:** Run. Expected: PASS. Run the full suite.
 - [ ] **Step 5:** Commit `feat: le capabilities — self-description with measured track record`.
+
+### Task 10c: `le visualize` — watch runs live, Claude Code style (same look as v1's `View`)
+
+**Files:**
+- Create: `local_executor/visualize.py`
+- Modify: `local_executor/cli.py` (subcommand `visualize [--last | --run ID] [--no-follow]`)
+- Test: `tests/test_visualize.py`
+
+**Interfaces:**
+- Consumes: `events.follow`, `read_events`, `current_run_id`, `latest_run_id`; `server.queued()`.
+- Produces:
+  - `render_event(ev: dict, color: bool, width: int) -> str`, with no trailing status line;
+  - `status_line(state: dict, color: bool) -> str`;
+  - `watch(run_id: str | None, follow: bool, out=sys.stdout) -> int`.
+    - With no run id and `follow`, it waits for `current` to appear, renders that run, and goes back to waiting (Ctrl-C exits 0).
+- Rendering: reuse v1's visual language from `exec_edit.View` (`local_executor/exec_edit.py`, Claude Code-style, already
+  approved by the user in v1 use). That means the same colour constants (orange `\033[38;5;208m` for `✻`, bold
+  bullets, dim `⎿`), the same `_bullet`/`_wrap` shapes, and the same width rule. Extract the shared bits into
+  `local_executor/style.py`, and have `View` import them so nothing is duplicated. Specifically:
+  - header line as in `View.header`: `✻ <model> · local executor · <label or kind> · <repo>`, followed by the box below;
+  - `stream`: printed live after `✻ Thinking…` in dim italics, wrapped as in `View.thinking`;
+  - `read` result: numbered lines as in `View.read` (`  ⎿  12 │ code`), capped at 20 lines, then `… N more`;
+  - `edit`: as in `View.result`, `⏺ Update(path)` then `⎿  ✓ Applied — N line(s) added, M removed` and the
+    numbered red/green rows (capped at 20). A rejected edit shows `✗ Rejected — <reason>. File left untouched.`
+  - `run_start`: a rounded box (`╭─ local-executor ─…╮`, `│ ← from: <caller> · <repo>`, `│ goal: …`, `│ check: …`, `╰…╯`).
+  - `action`: `⏺ Grep("pat", glob="*.ts")`, `⏺ Read(path:start-end)`, `⏺ Update(path)`, `⏺ Create(path)`, `⏺ Check`, `⏺ Symbols("q")`, `⏺ List(path)`, with the note below as `  ✻ "<note>"`, dimmed.
+  - `result`: `  ⎿  <summary>`.
+  - `edit`: under `⎿`, red `-` and green `+` diff lines, capped at 20 lines, then `… +N lines`.
+  - `check`: `✓ N passed` in green or `✗ N failed — <first failure>` in red.
+  - `rollback`: a yellow `↶ rolled back: <reason>`.
+  - `ask`: a cyan `? <question>`.
+  - `run_end`: `⏺ Done — GREEN|RED|NEEDS ANSWER (n steps · n checks · 48s · 21k local tokens)` and `  ⎿  lessons saved: n · example saved`.
+  - `thinking`: a spinner line `✻ Thinking… (12s)`, redrawn in place on a TTY. Without a TTY it is printed once.
+  - The status line is pinned at the bottom on a TTY: `✻ step 5/30 · ctx 14k/48k · 48s · queue 0`.
+- `color` is True only on a TTY and when `NO_COLOR` is unset. Lines are truncated to the terminal width.
+
+- [ ] **Step 1: Write failing tests** (`color=False`, width 80, events built by hand):
+  - `test_box_header`: a `run_start` render contains `╭─ local-executor`, `goal: fix rounding`, `check: npx vitest`, and every line is ≤ 80 chars.
+  - `test_action_lines`: a grep action gives `⏺ Grep("total", glob="*.ts")` with the note line `✻ "the total…"`; a read action gives `⏺ Read(src/a.ts:1-60)`.
+  - `test_edit_diff_capped`: a 50-line diff gives ≤ 22 lines, ending `… +`.
+  - `test_check_and_end`: green check gives `✓ 6 passed`; a red one gives `✗ 1 failed — cart.test.ts`; `run_end` green gives `⏺ Done — GREEN (5 steps · 1 check`.
+  - `test_replay_last`: write the events of a finished run to a temp `LE_HOME`. `watch(None, follow=False)` with `--last` semantics prints the box first and `Done` last, then returns 0.
+  - `test_no_ansi_without_tty`: the rendered text contains no `\x1b[`.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3:** Implement with ANSI escapes only (stdlib, no curses). The pinned status line uses
+  save-cursor / restore-cursor on a TTY.
+- [ ] **Step 4:** Run. Expected: PASS. Manually run `le visualize --last` after any fake run and check that it reads like the spec mock.
+- [ ] **Step 5:** Commit `feat: le visualize — live Claude-style view of runs`.
+
+### Task 10d: `adin init` — set up a repo (and the machine) once
+
+User request 2026-11-28. The command is `adin` (Ruling 4). The per-repo dir is still `.local-executor/` until the final rename.
+
+**Files:**
+- Create: `local_executor/init.py`
+- Modify: `local_executor/cli.py` (subcommand `init [--learn] [--preset NAME] [--global] [--repo DIR]`)
+- Test: `tests/test_init.py`
+
+**Interfaces:**
+- Consumes: `memory.append_lessons`/`load_notes` and `_ensure_excluded`; `triage.install_preset`; `server.health`/`ensure_up`; `install.install` (Task 11 — `--global` calls it if present, else prints "run after Task 11"); `client.ask_action` (only with `--learn`).
+- Produces:
+  - `detect(repo: Path) -> dict` (deterministic, no model):
+    - `languages` (from file extensions and manifests);
+    - `package_manager` (pnpm/npm/yarn/bun from lockfiles, go, pip/uv/poetry);
+    - `commands`: `{test, lint, typecheck, build}` taken from `package.json` scripts, `Makefile` targets, `go.mod` (`go test ./...`, `go vet ./...`), `pyproject.toml`/`pytest.ini` (`pytest`), `Cargo.toml` (`cargo test`);
+    - `layout`: top-level dirs, max 15;
+    - `agent_docs`: the paths of `CLAUDE.md`, `AGENTS.md`, `README*` that exist.
+  - `seed_notes(repo: Path, facts: dict) -> list[str]`: the note lines added. Each fact becomes one line (e.g. "test: pnpm test (package.json)"). A fact already present is skipped, and lines the user edited are never touched. The run id is `init`.
+  - `learn(repo: Path, ask=client.ask_action) -> list[str]`: the model reads `agent_docs` (each capped at 6k chars) and returns ≤ 10 one-line conventions or traps. They go through the same append path. Failures are reported, never fatal.
+  - `doctor() -> list[tuple[str, bool, str]]`: (check, ok, detail) for the git repo, the llama-server binary, the model file, the server health, and free GPU memory (via `nvidia-smi` if present).
+  - `init_repo(repo, learn=False, preset=None) -> str` and `init_global() -> str`: the printed summary, which ends with the suggested check commands, for example `--check "pnpm test"`.
+- Idempotent: a second run changes nothing and prints "already initialised; 0 new notes".
+
+- [ ] **Step 1: Write failing tests** (temp repos, no server):
+  - `test_detect_node_pnpm`: `package.json` with scripts test/lint/typecheck and `pnpm-lock.yaml` give `package_manager == "pnpm"` and `commands["test"] == "pnpm test"`.
+  - `test_detect_go_and_python`: `go.mod` gives `go test ./...`; `pyproject.toml` with `[tool.pytest.ini_options]` gives `pytest`.
+  - `test_seed_idempotent_and_respects_user_edits`: seed, edit a line by hand, seed again. The edited line is unchanged, nothing is duplicated, and `.local-executor/` appears in `.git/info/exclude` once.
+  - `test_learn_uses_fake_model`: a fake `ask` returns 12 lessons; ≤ 10 are added. When the fake raises `ServerDown`, the summary says "learn skipped: server down".
+  - `test_preset_installed`: `preset="example"` writes `.local-executor/triage.toml`.
+  - `test_not_git_repo`: `init_repo` on a plain dir returns a summary with "not a git repo" and creates nothing.
+  - `test_doctor_reports_missing_model`: with `LE_MODEL` pointing at a missing file, that check is not ok and its detail shows the path.
+- [ ] **Step 2:** Run `python3 -m unittest tests.test_init`. Expected: FAIL.
+- [ ] **Step 3:** Implement and wire `adin init`.
+- [ ] **Step 4:** Run. Expected: PASS, full suite. Then run `adin init` once in a scratch clone and read the summary.
+- [ ] **Step 5:** Commit `feat: adin init — seed repo notes, doctor, global setup`.
 
 ### Task 11: Agent instructions for every cloud agent
 
@@ -429,7 +565,10 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
   - `test_block_replaced_not_duplicated`: running it twice leaves exactly one start marker and keeps the user's other content.
 - [ ] **Step 2:** Run. Expected: FAIL.
 - [ ] **Step 3:** Write `docs/agent-instructions.md`. Its first rule: run `le capabilities` once per session
-  before the first delegation, and again after a red run, then follow its hints. It also carries the spec's skill rules:
+  before the first delegation, and again after a red run, then follow its hints. Second rule: always pass `--brief`.
+  Feed as much relevant project knowledge as you already have, in the shortest form, within 3k tokens: `path:lines — what`,
+  one-line signatures, exact helper and type names, conventions, traps, and what not to touch. Use pointers, not file
+  bodies. Include the spec's example. It also carries the spec's skill rules:
   - what to delegate and what never to;
   - write the failing test first when one is missing;
   - make one call, then review via the report and the `diff:` path;
