@@ -93,12 +93,13 @@ def sampling_params() -> dict:
     return {k: v for k, v in d.items() if k in SAMPLING_KEYS}
 
 
-def template_kwargs(effort: str) -> dict:
+def template_kwargs(effort: str, thinking: bool = False) -> dict:
     """chat_template_kwargs for whichever model the server runs: gpt-oss reads reasoning_effort, Qwen3 reads
     enable_thinking (off: 96% first-try vs 50% with thinking on the bench, 8x faster); each template ignores the
-    other's key. ADIN_TEMPLATE_KWARGS (JSON) overrides, e.g. '{"enable_thinking": true}'."""
+    other's key. `thinking` turns it on for one call (the --plan stage). ADIN_TEMPLATE_KWARGS (JSON) overrides,
+    e.g. '{"enable_thinking": true}'."""
     extra = paths.env("TEMPLATE_KWARGS").strip()
-    return {"reasoning_effort": effort, "enable_thinking": False, **(json.loads(extra) if extra else {})}
+    return {"reasoning_effort": effort, "enable_thinking": thinking, **(json.loads(extra) if extra else {})}
 
 
 class _NoView:
@@ -110,13 +111,13 @@ class _NoView:
     def thinking_end(self): pass
 
 
-def _stream(system, user, schema, view, name, max_tokens, effort, temperature, on_delta=None):
+def _stream(system, user, schema, view, name, max_tokens, effort, temperature, on_delta=None, thinking=False):
     """Stream one answer. Returns (content, usage dict or None, seconds). Raises ReasoningLoop on a loop;
     network errors propagate unchanged."""
     body = {
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "temperature": temperature, "max_tokens": max_tokens, "stream": True, "stream_options": {"include_usage": True},
-        "reasoning_effort": effort, "chat_template_kwargs": template_kwargs(effort),
+        "reasoning_effort": effort, "chat_template_kwargs": template_kwargs(effort, thinking),
         "response_format": {"type": "json_schema", "json_schema": {"name": name, "schema": schema}},
         **sampling_params(),
     }
@@ -163,13 +164,15 @@ def ask_json(system, user, schema, view, name="out", max_tokens=2000, effort="lo
 
 
 def ask_action(system: str, user: str, schema: dict, max_tokens: int = 4096, temperature: float = 0.0,
-               on_delta: Callable[[str], None] | None = None):
+               on_delta: Callable[[str], None] | None = None, thinking: bool = False):
     """One agent step: returns (parsed dict, Usage). A reasoning loop is cut and retried once, warmer.
+    `thinking` turns on the model's reasoning for this call (Qwen3 enable_thinking).
     `on_delta` gets each streamed content or reasoning delta (for live watching).
     Raises ServerDown (unreachable / died mid-stream) or BadOutput (not JSON, or looped twice)."""
     for attempt, temp in enumerate((temperature, max(temperature, 0.3))):
         try:
-            content, usage, dt = _stream(system, user, schema, _NoView(), "action", max_tokens, "low", temp, on_delta)
+            content, usage, dt = _stream(system, user, schema, _NoView(), "action", max_tokens, "low", temp, on_delta,
+                                       thinking)
         except ReasoningLoop as e:
             if attempt:
                 raise BadOutput(f"reasoning looped twice: {e}") from e

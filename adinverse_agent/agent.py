@@ -20,7 +20,8 @@ from .client import BadOutput, RequestRejected, ServerDown, Usage
 from .context import Context, Step, estimate_tokens, repo_map
 from .digest import filter_noise
 from .events import NullWriter
-from .prompts import ACTION_SCHEMA, ACTIONS, goal_block, memory_block, system_prompt
+from .prompts import (ACTION_SCHEMA, ACTIONS, PLAN_SCHEMA, goal_block, memory_block, plan_block, plan_system_prompt,
+                      system_prompt)
 from .task import failure_score, run_test
 from .tools import (CHANGED_OUTSIDE, Denied, EditRejected, RestoreIncomplete, Unavailable, Workspace, is_test_path,
                     protected_from_check)
@@ -28,6 +29,10 @@ from .tools import (CHANGED_OUTSIDE, Denied, EditRejected, RestoreIncomplete, Un
 CTX_TOKENS = 49152
 MAX_TOKENS = 4096
 DISTIL_MAX_TOKENS = 1024
+PLAN_MAX_TOKENS = 2048  # per planning step, reasoning included: a looping think is cut here, not at 4096
+PLAN_CHARS = 2000
+PLAN_PRELOAD = 3
+PRELOAD_LINES = 200
 REJECT_SHRINK = 0.75
 SAME_FAILURE_LIMIT = 3
 DIGEST_CHARS = 3000
@@ -58,6 +63,8 @@ class RunConfig:
     run_id: Optional[str] = None
     kind: Optional[str] = None
     cwd: Optional[str] = None  # where the caller ran adin (inside repo): the check runs here, relative paths resolve here
+    plan: bool = False  # --plan: a read-only planning stage with thinking on, before the execute loop
+    plan_steps: int = 8  # the planning stage's own step limit (cfg.steps is the execute stage's)
 
 
 @dataclass
@@ -81,6 +88,7 @@ class RunResult:
     unrestored: List[str] = field(default_factory=list)  # paths restore could not put back (RestoreIncomplete)
     kept: bool = False  # cfg.keep: a non-green run left its edits on disk
     unrestored_why: dict = field(default_factory=dict)  # path -> reason, only for "changed outside the run"
+    plan_steps: int = 0  # steps the --plan stage took
 
 
 # ---------------------------------------------------------------- fake model for the CLI subprocess tests
@@ -100,7 +108,7 @@ class ScriptedAsk:
     def from_file(cls, path: str) -> "ScriptedAsk":
         return cls(json.loads(Path(path).read_text()))
 
-    def __call__(self, system, user, schema, max_tokens=MAX_TOKENS, temperature=0.0, on_delta=None):
+    def __call__(self, system, user, schema, max_tokens=MAX_TOKENS, temperature=0.0, on_delta=None, thinking=False):
         if not self.entries:
             raise ServerDown("fake script exhausted")
         entry = dict(self.entries.pop(0))
@@ -211,7 +219,7 @@ class _Run:
         self.ctx = Context(goal_block(cfg.goal, cfg.resume_log, cfg.answer), hints, repo_map(self.ws, cfg.goal),
                            memory_block(self.notes, examples), brief=cfg.brief)
         self.outcome, self.model_summary, self.question, self.run_note, self.last_note = None, "", None, "", ""
-        self.steps = self.checks = 0
+        self.steps = self.checks = self.plan_steps = 0
         self.usage = Usage(0, 0, 0.0)
         self.keep_green = False
         self.last_green = self.edited_since_check = self.explored = False
@@ -447,6 +455,81 @@ class _Run:
             self.ctx.add(Step(n, action, args, result, compact))
             self.events.emit("result", n=n, action=action, ok=ok, summary=compact, detail=result[:DETAIL_CHARS])
 
+    # ---- the --plan stage ----------------------------------------------------------------------------------
+
+    def plan_stage(self):
+        """Read-only steps with thinking on, ending in a `plan` action (or the step limit). The plan, or what the
+        steps found, goes into the execute context with up to PLAN_PRELOAD files already read. ServerDown and
+        _DeadlineHit propagate."""
+        cfg = self.cfg
+        system = plan_system_prompt(cfg.check, (self.repo / ".codegraph").is_dir(), cfg.plan_steps)
+        pctx = Context(self.ctx.goal, self.ctx.hints, self.ctx.repo_map, self.ctx.memory, brief=cfg.brief,
+                       budget=CTX_TOKENS - PLAN_MAX_TOKENS - estimate_tokens(system) - 256)
+        self.events.emit("stage", stage="plan", steps=cfg.plan_steps)
+        plan, files = None, []
+        while self.plan_steps < cfg.plan_steps and self.now() < self.deadline:
+            n = self.plan_steps + 1
+            try:
+                server.touch()
+            except OSError:
+                pass
+            self.events.emit("thinking", n=n)
+            self.deltas.n = n
+            try:
+                reply, usage = self.ask(system, pctx.render(), PLAN_SCHEMA, max_tokens=PLAN_MAX_TOKENS,
+                                        on_delta=self.deltas, thinking=True)
+            except (BadOutput, RequestRejected) as e:
+                if isinstance(e, RequestRejected):
+                    pctx.budget = int(pctx.budget * REJECT_SHRINK)
+                msg = f"no usable reply ({str(e)[:120]}); think less and reply with one JSON action object"
+                self.plan_steps = n
+                pctx.add(Step(n, "invalid", {}, msg, f"failed step: {msg[:60]}"))
+                self.events.emit("result", n=n, action="invalid", ok=False, summary=msg, detail="")
+                continue
+            finally:
+                self.deltas.flush()
+            self.plan_steps = n
+            self.usage = Usage(*(a + b for a, b in zip(self.usage, usage)))
+            action = str(reply.get("action"))
+            args = reply.get("args") if isinstance(reply.get("args"), dict) else {}
+            self.events.emit("action", n=n, action=action, args=args, note=str(reply.get("note", ""))[:200],
+                             prompt_tokens=usage.prompt_tokens, completion_tokens=usage.completion_tokens,
+                             seconds=round(usage.seconds, 2))
+            if action == "plan":
+                text = str(args.get("plan", "")).strip()
+                if text:
+                    plan = text[:PLAN_CHARS]
+                    files = [f for f in args.get("files") or [] if isinstance(f, str)][:PLAN_PRELOAD]
+                    self.events.emit("result", n=n, action="plan", ok=True, summary="plan ready", detail=plan)
+                    break
+                result, ok, compact = "plan needs a non-empty 'plan' text", False, "plan rejected (empty)"
+            elif action in EXPLORE:
+                try:
+                    result, ok, compact = self.dispatch(n, action, args)
+                except Denied as e:
+                    result, ok, compact = str(e), False, f"{action} denied"
+                except (TypeError, ValueError) as e:
+                    result, ok, compact = f"bad args for {action}: {e}", False, f"{action} bad args"
+            else:
+                result, ok, compact = (f"{action!r} is not available while planning; look with list/grep/read, "
+                                       "then send plan"), False, f"{action} refused (planning)"
+            pctx.add(Step(n, action, args, result, compact))
+            self.events.emit("result", n=n, action=action, ok=ok, summary=compact, detail=result[:DETAIL_CHARS])
+        if plan is None:
+            found = [s.compact for s in pctx.steps]
+            plan = "No plan was finished. What planning looked at:\n" + "\n".join(f"- {c}" for c in found) \
+                if found else ""
+        if plan:
+            self.ctx.goal += "\n\n" + plan_block(plan)
+        for f in files:
+            try:
+                text = self.ws.read(f, 1, PRELOAD_LINES)
+            except (Denied, OSError, ValueError):
+                continue
+            self.ctx.add(Step(0, "read", {"path": f}, text, f"read {f} (opened by the plan)"))
+            self.explored = True
+        self.events.emit("stage", stage="execute", steps=cfg.steps)
+
     # ---- the end -------------------------------------------------------------------------------------------
 
     def settle(self, restore: bool):
@@ -517,6 +600,14 @@ def run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWr
             r.system = system_prompt(cfg.check, sorted(r.ws.protected), (r.repo / ".codegraph").is_dir(),
                                      r.keep_green)
             r.ctx.budget = CTX_TOKENS - MAX_TOKENS - estimate_tokens(r.system) - 256
+            if cfg.plan:
+                try:
+                    r.plan_stage()
+                except ServerDown as e:
+                    r.outcome, r.run_note = "server_down", f"model server down: {str(e)[:200]}"
+                except _DeadlineHit:
+                    r.outcome = "red"
+                    r.run_note = f"run timed out after {cfg.timeout_s}s (--timeout), during the plan stage"
             r.loop()
             finished = True
         except KeyboardInterrupt:
@@ -565,7 +656,7 @@ def run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWr
         seconds = round(now() - r.t0, 2)
         events.emit("run_end", outcome=outcome, exit_code=exit_code, steps=r.steps, checks=r.checks, seconds=seconds,
                     local_tokens=sum(r.usage[:2]), lessons=lessons, example_saved=example_saved,
-                    unrestored=r.unrestored)
+                    unrestored=r.unrestored, plan_steps=r.plan_steps)
     finally:
         if old is not None:
             for s, h in old.items():
@@ -587,4 +678,4 @@ def run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWr
                      model_summary=r.model_summary or r.last_note, question=r.question, log=log,
                      diff=r.diff, test_edits=r.test_edits, keep_green=r.keep_green, brief_tokens=r.ctx.brief_tokens,
                      brief_cut=r.ctx.brief_cut, unrestored=r.unrestored, kept=cfg.keep,
-                     unrestored_why=r.unrestored_why)
+                     unrestored_why=r.unrestored_why, plan_steps=r.plan_steps)

@@ -59,6 +59,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--protect", action="append", default=[], metavar="PATH", help="read-only for the model (repeatable)")
     r.add_argument("--repo", default=".", help="git repo (default: cwd)")
     r.add_argument("--steps", type=int, help=f"step limit (default {DEFAULT_STEPS})")
+    r.add_argument("--plan", action="store_true", help="plan first: read-only steps with thinking on, then execute")
+    r.add_argument("--plan-steps", type=int, default=8, help="step limit of the --plan stage (default 8)")
     r.add_argument("--timeout", type=_duration, help="run time limit (default 20m)")
     r.add_argument("--wait", type=_duration, help="how long to wait for the GPU (default 30m)")
     r.add_argument("--keep", action="store_true", default=None, help="keep the edits of a red run")
@@ -202,7 +204,7 @@ def _config(a):
         cfg = RunConfig(goal=a.goal, check=a.check, repo=where, cwd=where, brief=brief or "",
                         hints=list(a.file), protect=list(a.protect), steps=DEFAULT_STEPS if a.steps is None else a.steps,
                         timeout_s=DEFAULT_TIMEOUT_S if a.timeout is None else a.timeout, keep=bool(a.keep), label=a.label,
-                        kind=a.kind or capabilities.guess_kind(a.goal))
+                        kind=a.kind or capabilities.guess_kind(a.goal), plan=bool(a.plan), plan_steps=a.plan_steps)
     cfg.run_id = report.new_run_id()  # always fresh: a resumed run never overwrites its source
     return cfg, None
 
