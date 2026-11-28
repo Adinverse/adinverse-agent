@@ -17,7 +17,7 @@ Exit codes: 0 green, 1 red (files restored), 2 server down/no GPU room, 3 the mo
 - `adin install-instructions` writes the Claude skill (`$CLAUDE_CONFIG_DIR/skills/adin/SKILL.md`, and
   `~/.claude/skills` if present) and a marked block in `~/.codex/AGENTS.md` / `~/.gemini/GEMINI.md` when those
   directories exist. Re-running replaces the block in place.
-- `adin visualize` shows a run live; `adin stats` shows green rate and retries; `adin server status|start|stop`.
+- `adin visualize` shows a run live; `adin stats` shows green rate and retries; `adin server status|start`; `adin stop` stops the model server now (`--force` interrupts a running run, restoring its files).
 - The server starts on demand and stops after 10 idle minutes (`ADIN_AUTOSTART=0` disables autostart).
 - Data lives in `~/.local/share/adinverse-agent/` (override `ADIN_HOME`); per-repo notes in `<repo>/.adin/`.
 - Renamed from local-executor: the old `LE_*` / `LOCAL_EXECUTOR_*` env vars, `~/.local/share/local-executor/` (moved once, when nothing holds it) and `<repo>/.local-executor/` (read while `.adin/` is absent) still work.
