@@ -552,8 +552,10 @@ def run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWr
             for s, h in old.items():
                 signal.signal(s, h)
     if interrupted:
-        raise KeyboardInterrupt("adin run interrupted; touched files restored" + (
+        err = KeyboardInterrupt("adin run interrupted; touched files restored" + (
             f" except {', '.join(r.unrestored)}" if r.unrestored else ""))
+        err.unrestored = list(r.unrestored)
+        raise err
     check_summary = r.last_check
     if r.run_note:
         check_summary = f"{r.run_note}; last check: {r.last_check}" if r.last_check else r.run_note

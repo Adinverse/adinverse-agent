@@ -152,7 +152,7 @@ class TestFixRound(CliCase):
         self.assertEqual(holder.stdout.readline().strip(), "held")
         r = self.adin("run", "x", "--check", CHECK_CMD, "--wait", "20s", env=self.script([EDIT, CHECK, DONE]))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertRegex(r.stderr, r"queued behind \d+ run\(s\), waiting up to 20s")
+        self.assertRegex(r.stderr, r"queued behind 1 run\(s\), waiting up to 20s")
         self.assertGreater(self.last_row()["queue_s"], 0.5)
 
     def test_no_queue_notice_when_free(self):
@@ -210,8 +210,7 @@ class TestFixRound(CliCase):
         self.assertIn("nothing was changed", out)
 
     def test_crash_is_one_line_report(self):
-        env = {**self.script([EDIT]), "LE_HOME": str(self.home)}
-        # a script entry with an unknown action type crashes nothing; force a crash via a bad script file
+        env = self.script([EDIT])
         f = Path(self.tmp.name) / "bad.json"
         f.write_text("{not json")
         env["LE_FAKE_SCRIPT"] = str(f)
@@ -222,6 +221,30 @@ class TestFixRound(CliCase):
         self.assertEqual(len(r.stdout.strip().splitlines()), 1)
         self.assertIn("Traceback", r.stderr)
         self.assertEqual(self.last_row()["run_outcome"], "error")
+
+    def test_interrupt_names_unrestored_files(self):
+        import io
+        import threading
+        from contextlib import redirect_stdout
+        from unittest import mock
+        from local_executor.tools import RestoreIncomplete, Workspace
+        f = Path(self.tmp.name) / "s.json"
+        f.write_text(json.dumps([EDIT, {"action": "read", "args": {"path": "calc.py"}, "note": "z", "_sleep": 30}]))
+        env = {**self.env, "LE_FAKE_SCRIPT": str(f)}
+        for extra, key in (([], "text"), (["--json"], "json")):
+            (self.repo / "calc.py").write_text(BROKEN)
+            buf = io.StringIO()
+            timer = threading.Timer(1.5, os.kill, (os.getpid(), signal.SIGTERM))
+            with mock.patch.dict(os.environ, env), mock.patch.object(
+                    Workspace, "restore", side_effect=RestoreIncomplete({"calc.py": "busy"})), redirect_stdout(buf):
+                timer.start()
+                rc = cli.main(["run", "x", "--check", CHECK_CMD, "--repo", str(self.repo), *extra])
+            timer.cancel()
+            self.assertEqual(rc, 130)
+            if key == "json":
+                self.assertEqual(json.loads(buf.getvalue())["unrestored"], ["calc.py"])
+            else:
+                self.assertIn("⚠ not restored: calc.py", buf.getvalue())
 
     def test_bad_numbers_and_resume_flags(self):
         for args in (["--steps", "0"], ["--steps", "-3"], ["--timeout", "0s"], ["--answer", "x"],
