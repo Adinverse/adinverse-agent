@@ -82,7 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--preset", help="install a triage preset (e.g. bukumed)")
     i.add_argument("--global", dest="global_", action="store_true", help="check/provision the machine")
     i.add_argument("--repo", default=".", help="git repo (default: cwd)")
-    sub.add_parser("install-instructions", help="install the instructions for Claude (not yet implemented)")
+    sub.add_parser("install-instructions", help="install the agent instructions (Claude skill, Codex, Gemini)")
     sub.add_parser("bench", help="benchmark (not yet implemented)")
     return p
 
@@ -364,6 +364,11 @@ def main(argv=None) -> int:
             return cmd_stats(a)
         if a.cmd == "init":
             return cmd_init(a)
+        if a.cmd == "install-instructions":
+            from . import install
+            files = install.install()
+            print("\n".join(files) if files else "nothing written: no agent config dir found")
+            return 0
         return _stub(a.cmd)
     except KeyboardInterrupt:
         _say(f"{CMD}: interrupted")
