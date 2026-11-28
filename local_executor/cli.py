@@ -212,7 +212,7 @@ def cmd_run(a) -> int:
     t_lock = time.monotonic()
 
     def waiting():
-        _say(f"{CMD}: queued behind {server.queued()} run(s), waiting up to {wait}s")
+        _say(f"{CMD}: queued behind {server.queued() + 1} run(s), waiting up to {wait}s")
 
     try:
         try:
@@ -237,16 +237,18 @@ def cmd_run(a) -> int:
             return 2
     except KeyboardInterrupt as e:
         if state["started"] and "before it started" not in str(e):
-            what = "touched files restored"
+            what = "touched files restored" if not getattr(e, "unrestored", None) else "restore incomplete"
         else:
             what = "nothing was changed"
         q = state["queue_s"] if state["started"] else time.monotonic() - t_lock
         _metrics(cfg, run_id, "failed", "interrupted", q)
+        unrestored = list(getattr(e, "unrestored", []) or [])
         msg = f"{CMD}: INTERRUPTED — {what} (run {run_id})"
         if a.json:
-            print(json.dumps({"run_id": run_id, "outcome": "interrupted", "exit_code": 130, "message": msg}))
+            print(json.dumps({"run_id": run_id, "outcome": "interrupted", "exit_code": 130, "message": msg,
+                              "unrestored": unrestored}))
         else:
-            print(msg)
+            print(msg + (f"\n⚠ not restored: {', '.join(unrestored)}" if unrestored else ""))
         return 130
     except Exception as e:  # noqa: BLE001 — a crash is a one-line report, not a traceback on stdout
         traceback.print_exc(file=sys.stderr)
