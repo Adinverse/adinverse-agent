@@ -1,4 +1,5 @@
 """`adin init`: detect a repo's tooling, seed its notes, and (with --global) check the machine."""
+import importlib
 import json
 import os
 import re
@@ -219,32 +220,42 @@ def doctor() -> list[tuple[str, bool, str]]:
     return out
 
 
-def _is_git(repo: Path) -> bool:
-    r = subprocess.run(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"],
-                       capture_output=True, text=True)
-    return r.returncode == 0 and r.stdout.strip() == "true"
+class NotGitRepo(Exception):
+    """The target is not inside a git work tree."""
 
 
-def _doctor_lines() -> list[str]:
-    return [f"  {'ok  ' if ok else 'FAIL'} {name}: {detail}" for name, ok, detail in doctor()]
+def _toplevel(repo: Path) -> Path | None:
+    if not repo.is_dir():
+        return None
+    r = subprocess.run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else None
+
+
+def _doctor_lines(results) -> list[str]:
+    return [f"  {'ok  ' if ok else 'FAIL'} {name}: {detail}" for name, ok, detail in results]
 
 
 def init_repo(repo: Path, learn_docs: bool = False, preset: str | None = None, learn_fn=None) -> str:
-    repo = Path(repo)
-    if not repo.is_dir() or not _is_git(repo):
-        return f"adin init: not a git repo: {repo}; nothing created"
+    top = _toplevel(Path(repo))
+    if top is None:
+        raise NotGitRepo(f"adin init: not a git repo: {repo}; nothing created")
+    repo = top
     found = detect(repo)
     lines = [f"adin init: {repo}"]
     if preset:
-        try:
-            lines.append(f"preset: installed {triage.install_preset(preset, repo)}")
-        except ValueError as e:
-            lines.append(f"preset skipped: {e}")
+        if (repo / REPO_DIR / "triage.toml").exists():
+            lines.append("preset: already present (kept)")
+        else:
+            try:
+                lines.append(f"preset: installed {triage.install_preset(preset, repo)}")
+            except ValueError as e:
+                lines.append(f"preset skipped: {e}")
     added = seed_notes(repo, facts_from(found))
     if learn_docs:
         try:
+            server.ensure_up()  # honours LE_AUTOSTART
             added += (learn_fn or learn)(repo)
-        except client.ServerDown:
+        except (client.ServerDown, server.Busy):
             lines.append("learn skipped: server down")
         except (client.BadOutput, OSError) as e:
             lines.append(f"learn skipped: {e}")
@@ -265,19 +276,23 @@ def init_repo(repo: Path, learn_docs: bool = False, preset: str | None = None, l
 
 def init_global() -> str:
     """Machine setup: doctor, start the server if it can, then install the instruction files (Task 11)."""
-    lines = ["adin init --global", *_doctor_lines()]
-    checks = {n: ok for n, ok, _ in doctor()}
+    results = doctor()
+    lines = ["adin init --global", *_doctor_lines(results)]
+    checks = {n: ok for n, ok, _ in results}
     if not checks.get("server") and checks.get("llama-server") and checks.get("model file") \
             and os.environ.get("LE_AUTOSTART") != "0":
         try:
             server.ensure_up()
-            lines.append("server: started")
+            lines.append("server started (stops itself after 10 min idle)")
         except (client.ServerDown, server.Busy) as e:
             lines.append(f"server: not started ({e})")
     try:
-        from . import install
-    except ImportError:
+        install = importlib.import_module(f"{__package__}.install")
+    except ModuleNotFoundError as e:
+        if e.name != f"{__package__}.install":
+            raise
         lines.append("install: run after Task 11")
     else:
-        lines.append(str(install.install() or "install: done"))
+        out = install.install()
+        lines.append("install: done" if out is None else str(out))
     return "\n".join(lines)
