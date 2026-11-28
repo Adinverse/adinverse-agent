@@ -7,6 +7,7 @@ import re
 from typing import List, NamedTuple, Tuple
 
 BRIEF_LIMIT = 3000
+ARG_LIMIT = 400
 
 
 class Step(NamedTuple):
@@ -48,7 +49,8 @@ class Context:
         self.hints = list(hints)
         self.repo_map = repo_map
         self.memory = memory
-        self.brief = cap_brief(brief)[0]
+        self.brief, self.brief_cut = cap_brief(brief)
+        self.brief_tokens = estimate_tokens(self.brief)
         self.budget = budget
         self.keep_full = keep_full
         self.steps: List[Step] = []
@@ -64,7 +66,9 @@ class Context:
 
     @staticmethod
     def _full(s: Step, result: str) -> str:
-        return f"## Step {s.n}: {s.action} {s.args}\n{result}"
+        args = {k: _head_tail(v, ARG_LIMIT) if isinstance(v, str) and len(v) > ARG_LIMIT else v
+                for k, v in s.args.items()}
+        return f"## Step {s.n}: {s.action} {args}\n{result}"
 
     def _build(self, memory: str, repo_map: str, old: List[str], omitted: int, results: List[str]) -> str:
         parts = [f"# Goal\n{self.goal}"]
@@ -120,7 +124,7 @@ class Context:
             results[i] = _head_tail(results[i], max(len(results[i]) - _chars(over) - 40, 0))
         over = size() - self.budget
         if over > 0 and memory:
-            memory = memory[:max(len(memory) - _chars(over) - 5, 0)]
+            memory = memory[:max(len(memory) - _chars(over) - 20, 0)] + "\n… truncated"
         return self._build(memory, rmap, old, omitted, results)
 
 
@@ -128,12 +132,7 @@ def repo_map(ws, goal: str, cap_chars: int = 4000) -> str:
     """Top-level entries plus files whose path contains a goal word (>= 4 chars)."""
     words = {w.lower() for w in re.findall(r"[A-Za-z0-9_]+", goal) if len(w) >= 4}
     top = ws.list(".", 1)
-    matched = []
-    if words:
-        for line in ws.list(".", 50).splitlines():
-            path = line.split(" (")[0]
-            if not line.startswith("…") and any(w in path.lower() for w in words):
-                matched.append(line)
+    matched = ws.paths(sorted(words)) if words else []
     out = top + ("\n\nMatching goal words:\n" + "\n".join(matched) if matched else "")
     if len(out) > cap_chars:
         out = out[:cap_chars] + "\n… truncated"

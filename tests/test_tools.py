@@ -523,6 +523,18 @@ class GrepListSymbolsTest(RepoCase):
         self.assertIn("src/", out)
         self.assertNotIn("f.py", out)
 
+    def test_paths_matches_and_excludes_denied(self):
+        self.write("src/cart/total.ts", "x\n")
+        self.write("src/cart/secret.pem", "x\n")
+        self.write(".env.local", "x\n")
+        ws = self.ws()
+        self.assertEqual(ws.paths(["CART"]), ["src/cart/total.ts"])
+        self.assertEqual(ws.paths(["env", "pem"]), [])
+        self.assertEqual(ws.paths([]), [])
+        for i in range(5):
+            self.write(f"m{i}.txt", "x\n")
+        self.assertEqual(len(ws.paths(["m"], cap=3)), 3)
+
     def test_symbols_runs_codegraph_capped(self):
         (self.repo / ".codegraph").mkdir()
         bindir = self.root / "bin"

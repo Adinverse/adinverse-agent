@@ -252,6 +252,21 @@ class Workspace:
         more = len(entries) - LIST_CAP
         return "\n".join(entries[:LIST_CAP] + ([f"… {more} more"] if more > 0 else []))
 
+    def paths(self, substrs: List[str], cap: int = 40) -> List[str]:
+        """Repo files (tracked or untracked, not ignored, not denied) whose path contains any substring, case-insensitive."""
+        subs = [x.lower() for x in substrs if x]
+        if not subs:
+            return []
+        res = subprocess.run(["git", "-c", "core.quotepath=off", "ls-files", "-co", "--exclude-standard", "-z"],
+                             cwd=self.root, capture_output=True, text=True, errors="replace")
+        out = []
+        for f in sorted(set(res.stdout.split("\0"))):
+            if f and not self._denied(f) and any(x in f.lower() for x in subs):
+                out.append(f)
+                if len(out) >= cap:
+                    break
+        return out
+
     def grep(self, pattern: str, path: str = ".", glob: Optional[str] = None, cap: int = 60) -> str:
         base = self.resolve(path)
         cmd = ["git", "-c", "core.quotepath=off", "grep", "-n", "-I", "-E", "--untracked", "-e", pattern,
