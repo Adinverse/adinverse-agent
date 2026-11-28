@@ -1,0 +1,310 @@
+"""Guarded workspace tools: the local model touches files only through `Workspace`.
+
+Every path goes through `resolve` (deny list, repo-root containment, symlinks resolved). Writes snapshot the file on
+first touch (bytes + mode, or "did not exist"), so `restore` puts the repo back exactly, including the user's prior
+uncommitted work, and removes files and directories the model created.
+"""
+import difflib
+import os
+import shlex
+import subprocess
+from fnmatch import fnmatchcase
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from .task import apply_edit_lenient
+
+DENY = ["*.pem", "*.key", "id_rsa*", "id_ed25519*", "credentials*"]
+DENY_FILE = ".local-executor/deny"
+LINE_CAP = 400
+SYMBOLS_CAP = 6000
+SYMBOLS_TIMEOUT = 30
+LIST_CAP = 200
+
+Snap = Optional[Tuple[bytes, int]]  # (bytes, mode), or None when the file did not exist
+
+
+class Denied(Exception):
+    pass
+
+
+class EditRejected(Exception):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class Unavailable(Exception):
+    pass
+
+
+def is_test_path(rel: str) -> bool:
+    low = rel.lower()
+    name = low.rsplit("/", 1)[-1]
+    return "test" in name or "spec" in name or "__tests__/" in low or low.startswith("__tests__")
+
+
+def protected_from_check(check: str, repo: Path) -> set:
+    """Shell tokens of the check command (and `--opt=value` values) that are existing files in the repo."""
+    try:
+        tokens = shlex.split(check)
+    except ValueError:
+        tokens = check.split()
+    root = os.path.realpath(repo)
+    out = set()
+    for tok in tokens:
+        for cand in (tok, tok.split("=", 1)[1] if "=" in tok else None):
+            if not cand or os.path.isabs(cand):
+                continue
+            real = os.path.realpath(os.path.join(root, cand))
+            if real.startswith(root + os.sep) and os.path.isfile(real):
+                out.add(os.path.relpath(real, root))
+    return out
+
+
+def _write(path: Path, data: bytes, mode: Optional[int] = None) -> None:
+    with open(path, "wb") as fh:
+        fh.write(data)
+    if mode is not None:
+        os.chmod(path, mode)
+
+
+class Workspace:
+    def __init__(self, repo: Path, protected: set, deny_extra: list):
+        self.root = Path(os.path.realpath(repo))
+        self.protected = {os.path.normpath(p) for p in protected} | {DENY_FILE}
+        self.deny = list(deny_extra)
+        deny_file = self.root / DENY_FILE
+        if deny_file.is_file():
+            for ln in deny_file.read_text(errors="replace").splitlines():
+                ln = ln.strip()
+                if ln and not ln.startswith("#"):
+                    self.deny.append(ln)
+        self._snaps: Dict[str, Snap] = {}
+        self._dirs: List[str] = []  # directories the model created, in creation order
+
+    # ---- paths -------------------------------------------------------------------------------------------------
+
+    def _denied(self, rel: str) -> bool:
+        if rel in ("", "."):
+            return False
+        parts = rel.split("/")
+        if ".git" in parts:
+            return True
+        for part in parts:
+            low = part.lower()
+            if low.startswith(".env") and low != ".env.example":
+                return True
+            if any(fnmatchcase(low, pat) for pat in DENY):
+                return True
+        return any(fnmatchcase(rel, pat) or any(fnmatchcase(p, pat) for p in parts) for pat in self.deny)
+
+    def _rel(self, real: Path) -> str:
+        return os.path.relpath(real, self.root)
+
+    def resolve(self, rel: str) -> Path:
+        if not isinstance(rel, str) or os.path.isabs(rel):
+            raise Denied(f"denied: {rel!r} (absolute paths are not allowed)")
+        lex = os.path.normpath(rel or ".")
+        if lex == ".." or lex.startswith("../"):
+            raise Denied(f"denied: {rel} is outside the repo")
+        real = Path(os.path.realpath(self.root / lex))
+        if real != self.root and self.root not in real.parents:
+            raise Denied(f"denied: {rel} resolves outside the repo")
+        if self._denied(lex) or self._denied(self._rel(real)):
+            raise Denied(f"denied: {rel} (secret or excluded path)")
+        return real
+
+    def _writable(self, rel: str) -> Tuple[Path, str]:
+        path = self.resolve(rel)
+        key = self._rel(path)
+        if key in self.protected or os.path.normpath(rel) in self.protected:
+            raise EditRejected(f"protected: {key} is read by the check (or --protect); change the code, not it")
+        return path, key
+
+    # ---- read-only tools ---------------------------------------------------------------------------------------
+
+    def list(self, path: str = ".", depth: int = 2) -> str:
+        base = self.resolve(path)
+        if not base.is_dir():
+            return f"not a directory: {path}"
+        brel = self._rel(base)
+        res = subprocess.run(["git", "-c", "core.quotepath=off", "ls-files", "-co", "--exclude-standard", "--", brel],
+                             cwd=self.root, capture_output=True, text=True, errors="replace")
+        files, dirs = [], {}
+        for f in sorted(set(res.stdout.splitlines())):
+            if self._denied(f):
+                continue
+            sub = f if brel == "." else os.path.relpath(f, brel)
+            parts = sub.split("/")
+            if len(parts) <= depth:
+                files.append(f)
+            else:
+                d = ("" if brel == "." else brel + "/") + "/".join(parts[:depth]) + "/"
+                dirs[d] = dirs.get(d, 0) + 1
+        entries = sorted(files + [f"{d} ({n} files)" for d, n in dirs.items()])
+        if not entries:
+            return f"(empty: {path})"
+        more = len(entries) - LIST_CAP
+        return "\n".join(entries[:LIST_CAP] + ([f"… {more} more"] if more > 0 else []))
+
+    def grep(self, pattern: str, path: str = ".", glob: Optional[str] = None, cap: int = 60) -> str:
+        base = self.resolve(path)
+        cmd = ["git", "-c", "core.quotepath=off", "grep", "-n", "-I", "-E", "--untracked", "-e", pattern,
+               "--", self._rel(base)]
+        res = subprocess.run(cmd, cwd=self.root, capture_output=True, text=True, errors="replace")
+        if res.returncode == 1:
+            return f"no matches for {pattern!r}"
+        if res.returncode != 0:
+            return f"grep error: {res.stderr.strip()[:300]}"
+        hits = []
+        for ln in res.stdout.splitlines():
+            f = ln.split(":", 1)[0]
+            if self._denied(f):
+                continue
+            if glob and not (fnmatchcase(f, glob) or fnmatchcase(f.rsplit("/", 1)[-1], glob)):
+                continue
+            hits.append(ln if len(ln) <= LINE_CAP else ln[:LINE_CAP] + "…")
+        if not hits:
+            return f"no matches for {pattern!r}"
+        more = len(hits) - cap
+        return "\n".join(hits[:cap] + ([f"… {more} more (narrow the pattern, path or glob)"] if more > 0 else []))
+
+    def read(self, path: str, start: int = 1, end: Optional[int] = None, cap: int = 200) -> str:
+        p = self.resolve(path)
+        if p.is_dir():
+            return f"is a directory: {path} (use list)"
+        if not p.is_file():
+            return f"not found: {path}"
+        data = p.read_bytes()
+        if b"\x00" in data[:8192]:
+            return f"binary file, refused: {path}"
+        lines = data.decode("utf-8", errors="replace").splitlines()
+        if not lines:
+            return f"(empty file: {path})"
+        start = max(1, int(start))
+        last = len(lines) if end is None else min(int(end), len(lines))
+        truncated = last - start + 1 > cap
+        if truncated:
+            last = start + cap - 1
+        out = []
+        for n in range(start, last + 1):
+            ln = lines[n - 1]
+            out.append(f"{n:>5}| {ln if len(ln) <= LINE_CAP else ln[:LINE_CAP] + '…'}")
+        if not out:
+            return f"{path} has {len(lines)} lines; start {start} is past the end"
+        if truncated:
+            out.append(f"… truncated, use start/end ({len(lines)} lines total)")
+        return "\n".join(out)
+
+    def symbols(self, query: str) -> str:
+        if not (self.root / ".codegraph").is_dir():
+            raise Unavailable("symbols: no .codegraph/ index in this repo")
+        try:
+            res = subprocess.run(["codegraph", "explore", query], cwd=self.root, capture_output=True, text=True,
+                                 errors="replace", timeout=SYMBOLS_TIMEOUT)
+        except FileNotFoundError:
+            raise Unavailable("symbols: codegraph is not installed")
+        except subprocess.TimeoutExpired:
+            return f"symbols: codegraph timed out after {SYMBOLS_TIMEOUT}s; use grep"
+        out = res.stdout if res.returncode == 0 else f"symbols error: {res.stderr.strip()}"
+        return out if len(out) <= SYMBOLS_CAP else out[:SYMBOLS_CAP] + "\n… truncated"
+
+    # ---- writes ------------------------------------------------------------------------------------------------
+
+    def _snapshot(self, key: str, path: Path) -> None:
+        if key not in self._snaps:
+            self._snaps[key] = (path.read_bytes(), os.stat(path).st_mode & 0o7777) if path.exists() else None
+
+    def edit(self, path: str, old_str: str, new_str: str) -> str:
+        p, key = self._writable(path)
+        if not p.is_file():
+            raise EditRejected(f"{path} does not exist; use create")
+        data = p.read_bytes()
+        if b"\x00" in data[:8192]:
+            raise EditRejected(f"{path} is a binary file; not editable")
+        try:
+            src = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise EditRejected(f"{path} is not UTF-8; not editable")
+        if not old_str:
+            raise EditRejected("old_str is empty; quote the exact lines to replace")
+        res, lenient = apply_edit_lenient(src, old_str, new_str)
+        if res.new_src is None:
+            if res.matches > 1:
+                raise EditRejected(f"old_str matches {res.matches} places in {path}; add surrounding lines to make it unique")
+            raise EditRejected(f"old_str not found in {path}; read the file and copy the exact lines")
+        self._snapshot(key, p)
+        _write(p, res.new_src.encode("utf-8"))
+        return f"edited {key}" + (" (matched ignoring indentation; re-indented)" if lenient else "")
+
+    def create(self, path: str, content: str) -> str:
+        p, key = self._writable(path)
+        if p.exists():
+            raise EditRejected(f"{path} already exists; use edit")
+        missing = []
+        d = p.parent
+        while not d.exists():
+            missing.append(d)
+            d = d.parent
+        for d in reversed(missing):
+            d.mkdir()
+            self._dirs.append(self._rel(d))
+        self._snapshot(key, p)
+        _write(p, content.encode("utf-8"))
+        return f"created {key} ({len(content.splitlines())} lines)"
+
+    # ---- snapshot store ----------------------------------------------------------------------------------------
+
+    def touched(self) -> List[str]:
+        return sorted(self._snaps)
+
+    def diff(self) -> str:
+        out = []
+        for key in self.touched():
+            snap = self._snaps[key]
+            p = self.root / key
+            before = snap[0].decode("utf-8", errors="replace") if snap else ""
+            after = p.read_bytes().decode("utf-8", errors="replace") if p.exists() else ""
+            out += difflib.unified_diff(before.splitlines(keepends=True), after.splitlines(keepends=True),
+                                        f"a/{key}" if snap else "/dev/null",
+                                        f"b/{key}" if p.exists() else "/dev/null")
+        return "".join(ln if ln.endswith("\n") else ln + "\n" for ln in out)
+
+    def _put(self, key: str, snap: Snap) -> None:
+        p = self.root / key
+        if snap is None:
+            if p.exists() or p.is_symlink():
+                p.unlink()
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            _write(p, *snap)
+
+    def _rmdirs(self, keep: List[str]) -> None:
+        for d in sorted((d for d in self._dirs if d not in keep), key=lambda d: d.count("/"), reverse=True):
+            try:
+                (self.root / d).rmdir()
+            except OSError:
+                pass  # not empty (something else wrote there) or already gone
+        self._dirs = [d for d in self._dirs if d in keep]
+
+    def restore(self) -> None:
+        for key, snap in self._snaps.items():
+            self._put(key, snap)
+        self._rmdirs([])
+        self._snaps.clear()
+
+    def checkpoint(self) -> dict:
+        files = {}
+        for key in self._snaps:
+            p = self.root / key
+            files[key] = (p.read_bytes(), os.stat(p).st_mode & 0o7777) if p.exists() else None
+        return {"files": files, "dirs": list(self._dirs)}
+
+    def rollback(self, cp: dict) -> None:
+        for key in list(self._snaps):
+            if key in cp["files"]:
+                self._put(key, cp["files"][key])
+            else:  # first touched after the checkpoint: its checkpoint state is the snapshot
+                self._put(key, self._snaps.pop(key))
+        self._rmdirs(cp["dirs"])

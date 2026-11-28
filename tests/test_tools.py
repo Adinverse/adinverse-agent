@@ -1,0 +1,318 @@
+"""Guarded workspace tools and the snapshot store — a temporary git repo per test, no server."""
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from local_executor import tools
+from local_executor.tools import Denied, EditRejected, Unavailable, Workspace
+
+
+def git(repo, *args):
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+
+class RepoCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q")
+        git(self.repo, "config", "user.email", "t@t")
+        git(self.repo, "config", "user.name", "t")
+        self.write("a.py", "def f():\n    return 1\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "init")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def write(self, rel, content):
+        p = self.repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            p.write_bytes(content)
+        else:
+            p.write_text(content)
+        return p
+
+    def ws(self, protected=(), deny_extra=()):
+        return Workspace(self.repo, set(protected), list(deny_extra))
+
+
+class DenyTest(RepoCase):
+    def test_denies_secrets(self):
+        for rel in [".env", ".env.local", "a/b.pem", "x.key", "id_ed25519", "credentials.json", "x/.env.local"]:
+            self.write(rel, "SECRET=1\n")
+        ws = self.ws()
+        for rel in [".env", ".env.local", "a/b.pem", "x.key", "id_ed25519", "credentials.json",
+                    ".git/config", "x/.env.local", "src/../.env"]:
+            with self.subTest(rel=rel):
+                with self.assertRaises(Denied):
+                    ws.read(rel)
+                with self.assertRaises(Denied):
+                    ws.edit(rel, "SECRET=1", "SECRET=2")
+        with self.assertRaises(Denied):
+            ws.create("new/.env", "X=1\n")
+
+    def test_allows_env_example_and_key_names(self):
+        self.write(".env.example", "SECRET=\n")
+        self.write("src/translationKeys.ts", "export const k = 1;\n")
+        ws = self.ws()
+        self.assertIn("SECRET=", ws.read(".env.example"))
+        self.assertIn("export const k", ws.read("src/translationKeys.ts"))
+
+    def test_deny_file_extends(self):
+        self.write(".local-executor/deny", "# comment\n\nsecrets/*\n")
+        self.write("secrets/a.txt", "x\n")
+        ws = self.ws()
+        with self.assertRaises(Denied):
+            ws.read("secrets/a.txt")
+        with self.assertRaises(Denied):
+            ws.edit("secrets/a.txt", "x", "y")
+
+    def test_deny_extra_argument(self):
+        self.write("private/z.txt", "x\n")
+        with self.assertRaises(Denied):
+            self.ws(deny_extra=["private/*"]).read("private/z.txt")
+
+    def test_outside_repo_denied(self):
+        (self.root / "x").write_text("outside\n")
+        os.symlink(self.root / "x", self.repo / "link.txt")
+        ws = self.ws()
+        for rel in ["../x", "/etc/passwd", "link.txt"]:
+            with self.subTest(rel=rel):
+                with self.assertRaises(Denied):
+                    ws.read(rel)
+        with self.assertRaises(Denied):
+            ws.create("../y.txt", "x")
+        self.assertFalse((self.root / "y.txt").exists())
+
+    def test_symlink_to_denied_file_denied(self):
+        self.write(".env", "SECRET=1\n")
+        os.symlink(self.repo / ".env", self.repo / "harmless.txt")
+        with self.assertRaises(Denied):
+            self.ws().read("harmless.txt")
+
+    def test_grep_and_list_hide_denied(self):
+        self.write("credentials.json", "needle\n")
+        self.write("b.py", "needle\n")
+        ws = self.ws()
+        out = ws.grep("needle")
+        self.assertIn("b.py:1:needle", out)
+        self.assertNotIn("credentials", out)
+        listing = ws.list()
+        self.assertIn("b.py", listing)
+        self.assertNotIn("credentials", listing)
+        self.assertNotIn(".git", listing)
+
+
+class ProtectTest(RepoCase):
+    def test_protected_is_read_only(self):
+        self.write("src/a.test.ts", "expect(1).toBe(1)\n")
+        ws = self.ws(protected={"src/a.test.ts"})
+        self.assertIn("expect(1)", ws.read("src/a.test.ts"))
+        with self.assertRaises(EditRejected) as cm:
+            ws.edit("src/a.test.ts", "toBe(1)", "toBe(2)")
+        self.assertIn("protected", cm.exception.reason)
+        with self.assertRaises(EditRejected) as cm:
+            ws.edit("./src/a.test.ts", "toBe(1)", "toBe(2)")
+        self.assertIn("protected", cm.exception.reason)
+        self.assertEqual((self.repo / "src/a.test.ts").read_text(), "expect(1).toBe(1)\n")
+
+    def test_protected_from_check(self):
+        self.write("src/a.test.ts", "x\n")
+        self.assertEqual(tools.protected_from_check("npx vitest run src/a.test.ts", self.repo), {"src/a.test.ts"})
+        self.assertEqual(tools.protected_from_check("pytest ./src/a.test.ts --cov=src/a.test.ts", self.repo),
+                         {"src/a.test.ts"})
+        self.assertEqual(tools.protected_from_check("go test ./...", self.repo), set())
+
+    def test_is_test_path(self):
+        for rel in ["src/a.test.ts", "tests/test_x.py", "src/b.spec.js", "src/__tests__/c.ts"]:
+            self.assertTrue(tools.is_test_path(rel), rel)
+        for rel in ["src/a.ts", "README.md"]:
+            self.assertFalse(tools.is_test_path(rel), rel)
+
+
+class EditTest(RepoCase):
+    def test_edit_exact_once(self):
+        self.write("b.py", "x = 1\nx = 1\ny = 2\n")
+        ws = self.ws()
+        with self.assertRaises(EditRejected) as cm:
+            ws.edit("b.py", "x = 1", "x = 3")
+        self.assertIn("matches 2", cm.exception.reason)
+        ws.edit("b.py", "y = 2", "y = 5")
+        self.assertEqual((self.repo / "b.py").read_text(), "x = 1\nx = 1\ny = 5\n")
+
+    def test_edit_not_found(self):
+        with self.assertRaises(EditRejected) as cm:
+            self.ws().edit("a.py", "nope", "x")
+        self.assertIn("not found", cm.exception.reason)
+
+    def test_edit_missing_file_and_create_existing(self):
+        ws = self.ws()
+        with self.assertRaises(EditRejected) as cm:
+            ws.edit("missing.py", "a", "b")
+        self.assertIn("create", cm.exception.reason)
+        with self.assertRaises(EditRejected) as cm:
+            ws.create("a.py", "x")
+        self.assertIn("edit", cm.exception.reason)
+
+    def test_edit_lenient_indent(self):
+        ws = self.ws()
+        ws.edit("a.py", "return 1", "return 2")
+        ws.edit("a.py", "\treturn 2", "\treturn 3")  # wrong indentation from the model
+        self.assertEqual((self.repo / "a.py").read_text(), "def f():\n    return 3\n")
+
+
+class SnapshotTest(RepoCase):
+    def test_restore_undoes_edits_and_creates(self):
+        original = (self.repo / "a.py").read_bytes()
+        ws = self.ws()
+        ws.edit("a.py", "return 1", "return 2")
+        ws.create("new/dir/t.py", "print(1)\n")
+        self.assertTrue((self.repo / "new/dir/t.py").exists())
+        self.assertEqual(ws.touched(), ["a.py", "new/dir/t.py"])
+        ws.restore()
+        self.assertEqual((self.repo / "a.py").read_bytes(), original)
+        self.assertFalse((self.repo / "new/dir/t.py").exists())
+        self.assertFalse((self.repo / "new").exists())
+        self.assertEqual(subprocess.run(["git", "status", "--porcelain"], cwd=self.repo,
+                                        capture_output=True, text=True).stdout, "")
+
+    def test_restore_keeps_dir_that_existed(self):
+        self.write("pkg/keep.py", "k\n")
+        ws = self.ws()
+        ws.create("pkg/sub/n.py", "n\n")
+        ws.restore()
+        self.assertTrue((self.repo / "pkg/keep.py").exists())
+        self.assertFalse((self.repo / "pkg/sub").exists())
+
+    def test_restore_keeps_prior_uncommitted_work(self):
+        self.write("a.py", "X")
+        ws = self.ws()
+        ws.edit("a.py", "X", "Y")
+        ws.edit("a.py", "Y", "Z")
+        ws.restore()
+        self.assertEqual((self.repo / "a.py").read_text(), "X")
+
+    def test_restore_preserves_mode_and_bytes(self):
+        p = self.write("run.sh", b"#!/bin/sh\r\necho hi\r\n")
+        os.chmod(p, 0o755)
+        ws = self.ws()
+        ws.edit("run.sh", "echo hi", "echo bye")
+        p.unlink()  # something removed it mid-run
+        ws.restore()
+        self.assertEqual(p.read_bytes(), b"#!/bin/sh\r\necho hi\r\n")
+        self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o755)
+
+    def test_diff_is_against_snapshot(self):
+        self.write("a.py", "def f():\n    return 1\n# user wip\n")
+        ws = self.ws()
+        ws.edit("a.py", "return 1", "return 2")
+        ws.create("n.py", "new\n")
+        d = ws.diff()
+        self.assertIn("-    return 1", d)
+        self.assertIn("+    return 2", d)
+        self.assertNotIn("+# user wip", d)
+        self.assertIn("+new", d)
+        self.assertIn("/dev/null", d)
+
+    def test_checkpoint_rollback(self):
+        ws = self.ws()
+        ws.edit("a.py", "return 1", "return 2")
+        cp = ws.checkpoint()
+        ws.edit("a.py", "return 2", "return 3")
+        ws.create("late/n.py", "n\n")
+        ws.rollback(cp)
+        self.assertEqual((self.repo / "a.py").read_text(), "def f():\n    return 2\n")
+        self.assertFalse((self.repo / "late").exists())
+        ws.restore()
+        self.assertEqual((self.repo / "a.py").read_text(), "def f():\n    return 1\n")
+
+
+class ReadTest(RepoCase):
+    def test_binary_and_huge_files(self):
+        self.write("bin.dat", b"abc\x00def")
+        self.write("big.txt", "".join(f"row {n}\n" for n in range(1, 5001)))
+        self.write("latin.txt", "caf\xe9\n".encode("latin-1"))
+        ws = self.ws()
+        self.assertIn("binary file", ws.read("bin.dat"))
+        out = ws.read("big.txt")
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 201)
+        self.assertEqual(lines[0], "    1| row 1")
+        self.assertEqual(lines[199], "  200| row 200")
+        self.assertIn("… truncated, use start/end", lines[200])
+        self.assertIn(" 4000| row 4000", ws.read("big.txt", start=4000, end=4001))
+        self.assertIn("caf�", ws.read("latin.txt"))
+        with self.assertRaises(EditRejected) as cm:
+            ws.edit("latin.txt", "caf", "tea")
+        self.assertIn("not UTF-8", cm.exception.reason)
+        with self.assertRaises(EditRejected):
+            ws.edit("bin.dat", "abc", "x")
+
+    def test_read_missing(self):
+        self.assertIn("not found", self.ws().read("nope.py"))
+
+
+class GrepListSymbolsTest(RepoCase):
+    def test_grep_caps_and_skips_binary(self):
+        self.write("many.txt", "".join("hit\n" for _ in range(80)))
+        self.write("bin.dat", b"hit\x00hit")
+        ws = self.ws()
+        out = ws.grep("hit", cap=60)
+        self.assertNotIn("bin.dat", out)
+        self.assertEqual(sum(1 for ln in out.splitlines() if ln.startswith("many.txt:")), 60)
+        self.assertIn("… 20 more", out)
+
+    def test_grep_glob_path_and_no_match(self):
+        self.write("src/x.ts", "needle\n")
+        self.write("src/y.py", "needle\n")
+        ws = self.ws()
+        out = ws.grep("needle", path="src", glob="*.ts")
+        self.assertIn("src/x.ts:1:needle", out)
+        self.assertNotIn("y.py", out)
+        self.assertIn("no matches", ws.grep("zzzz_nothing"))
+
+    def test_list_depth(self):
+        self.write("src/deep/er/f.py", "x\n")
+        out = self.ws().list(".", depth=2)
+        self.assertIn("a.py", out)
+        self.assertIn("src/", out)
+        self.assertNotIn("f.py", out)
+
+    def test_symbols_runs_codegraph_capped(self):
+        (self.repo / ".codegraph").mkdir()
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        fake = bindir / "codegraph"
+        fake.write_text('#!/bin/sh\n[ "$1" = explore ] && [ "$2" = "Workspace" ] && python3 -c "print(\'x\' * 10000)"\n')
+        fake.chmod(0o755)
+        old = os.environ["PATH"]
+        os.environ["PATH"] = f"{bindir}{os.pathsep}{old}"
+        try:
+            out = self.ws().symbols("Workspace")
+        finally:
+            os.environ["PATH"] = old
+        self.assertTrue(out.startswith("xxx"))
+        self.assertLessEqual(len(out), 6000 + len("\n… truncated"))
+        self.assertTrue(out.endswith("… truncated"))
+
+    def test_list_subdir_depth(self):
+        self.write("src/deep/er/f.py", "x\n")
+        self.write("src/top.py", "x\n")
+        out = self.ws().list("src", depth=1)
+        self.assertIn("src/top.py", out)
+        self.assertIn("src/deep/ (1 files)", out)
+
+    def test_symbols_unavailable_without_codegraph(self):
+        with self.assertRaises(Unavailable):
+            self.ws().symbols("Workspace")
+
+
+if __name__ == "__main__":
+    unittest.main()
