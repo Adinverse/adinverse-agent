@@ -9,7 +9,7 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import agent, client, metrics, paths, report, server
+from . import agent, capabilities, client, metrics, paths, report, server
 from .agent import RunConfig, RunResult
 from .client import ServerDown
 from .events import EventWriter
@@ -60,6 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--wait", type=_duration, help="how long to wait for the GPU (default 30m)")
     r.add_argument("--keep", action="store_true", default=None, help="keep the edits of a red run")
     r.add_argument("--label")
+    r.add_argument("--kind", help="task kind for the track record (default: guessed from the goal)")
     r.add_argument("--json", action="store_true", help="print the report as one JSON object")
     r.add_argument("--resume", metavar="ID", help="continue a run that asked a question")
     r.add_argument("--answer", help="the answer, with --resume")
@@ -71,6 +72,9 @@ def build_parser() -> argparse.ArgumentParser:
     st = sub.add_parser("stats", help="runs, green rate, retries per label")
     st.add_argument("--since", type=_duration, help="e.g. 7d")
     st.add_argument("--label")
+    cp = sub.add_parser("capabilities", help="what you can delegate to adin, its track record and live status")
+    cp.add_argument("--json", action="store_true")
+    cp.add_argument("--repo", help="git repo to describe (default: the one containing cwd, if any)")
     sub.add_parser("install-instructions", help="install the instructions for Claude (not yet implemented)")
     sub.add_parser("bench", help="benchmark (not yet implemented)")
     return p
@@ -154,6 +158,8 @@ def _config(a):
             cfg.hints = list(a.file)
         if a.protect:
             cfg.protect = list(a.protect)
+        if a.kind:
+            cfg.kind = a.kind
         for name, val in (("steps", a.steps), ("timeout_s", a.timeout), ("keep", a.keep), ("label", a.label)):
             if val is not None:
                 setattr(cfg, name, val)
@@ -164,7 +170,8 @@ def _config(a):
             return None, "--check COMMAND is required"
         cfg = RunConfig(goal=a.goal, check=a.check, repo=str(Path(a.repo).expanduser().resolve()), brief=brief or "",
                         hints=list(a.file), protect=list(a.protect), steps=a.steps or DEFAULT_STEPS,
-                        timeout_s=a.timeout or DEFAULT_TIMEOUT_S, keep=bool(a.keep), label=a.label)
+                        timeout_s=a.timeout or DEFAULT_TIMEOUT_S, keep=bool(a.keep), label=a.label,
+                        kind=a.kind or capabilities.guess_kind(a.goal))
     cfg.run_id = report.new_run_id()  # always fresh: a resumed run never overwrites its source
     return cfg, None
 
@@ -220,6 +227,13 @@ def cmd_run(a) -> int:
     return res.exit_code
 
 
+def cmd_capabilities(a) -> int:
+    repo = capabilities.repo_root(Path(a.repo).expanduser() if a.repo else None)
+    data = capabilities.collect(repo)
+    print(capabilities.render_json(data) if a.json else capabilities.render_text(data))
+    return 0
+
+
 def cmd_stats(a) -> int:
     since = None
     if a.since is not None:
@@ -272,6 +286,8 @@ def main(argv=None) -> int:
             return cmd_run(a)
         if a.cmd == "server":
             return server.main([a.action] if a.action else ["status"])
+        if a.cmd == "capabilities":
+            return cmd_capabilities(a)
         if a.cmd == "stats":
             return cmd_stats(a)
         return _stub(a.cmd)

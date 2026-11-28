@@ -1,0 +1,77 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from local_executor import capabilities as cap
+
+ADIN = str(Path(__file__).resolve().parents[1] / "adin")
+
+
+def rows(kind, n, green):
+    return [{"tool": "run", "kind": kind, "outcome": "green" if i < green else "failed", "steps": 5,
+             "seconds": 120} for i in range(n)]
+
+
+def data(repo=None):
+    return {"can": cap.CAN, "cannot": cap.CANNOT, "limits": cap.limits(), "track_record": {},
+            "status": {"server": "down", "gpu_lock_held": False, "queued": 0, "autostart": True}, "repo": repo}
+
+
+class TestCapabilities(unittest.TestCase):
+    def test_guess_kind(self):
+        self.assertEqual(cap.guess_kind("rename calc_tax to compute_tax"), "rename")
+        self.assertEqual(cap.guess_kind("move the hardcoded label to the locale file"), "i18n")
+        self.assertEqual(cap.guess_kind("fix rounding in cart total"), "fix")
+        self.assertEqual(cap.guess_kind("add a test for cart"), "add-test")
+        self.assertEqual(cap.guess_kind("tidy"), "other")
+
+    def test_track_record_hints(self):
+        t = cap.track_record(rows("rename", 10, 9) + rows("add-test", 6, 1) + rows("fix", 2, 2) + rows("i18n", 10, 4))
+        self.assertEqual(t["rename"]["hint"], "delegate")
+        self.assertEqual(t["rename"]["median_minutes"], 2.0)
+        self.assertEqual(t["add-test"]["hint"], "do it yourself")
+        self.assertEqual(t["fix"]["hint"], "no data yet")
+        self.assertEqual(t["i18n"]["hint"], "delegate only with a precise goal and file hints")
+
+    def test_text_sections_short_and_repo(self):
+        text = cap.render_text(data())
+        for s in ("can:", "cannot:", "limits:", "track record:", "status:"):
+            self.assertIn(s, text)
+        self.assertLessEqual(len(text.splitlines()), 30)
+        self.assertNotIn("repo:", text)
+        inner = cap.render_text(data({"notes": 4, "examples": 1, "codegraph": False}))
+        self.assertIn("repo: 4 notes", inner)
+        self.assertIn("codegraph: no", inner)
+
+    def test_limits_match_config(self):
+        text = cap.render_text(data())
+        for s in ("48k context", "30 steps", "20 min", "1 task at a time", "brief ≤ 3k tokens"):
+            self.assertIn(s, text)
+
+    def test_json_keys(self):
+        self.assertEqual(set(json.loads(cap.render_json(data()))),
+                         {"can", "cannot", "limits", "track_record", "status", "repo"})
+
+
+class TestCli(unittest.TestCase):
+    def test_capabilities_command(self):
+        with tempfile.TemporaryDirectory() as t:
+            env = {**os.environ, "LE_HOME": t, "LE_AUTOSTART": "0", "LE_URL": "http://127.0.0.1:1/v1/chat/completions"}
+            env.pop("LOCAL_EXECUTOR_METRICS", None)
+            r = subprocess.run([sys.executable, ADIN, "capabilities", "--json"], capture_output=True, text=True,
+                               env=env, cwd=t, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            d = json.loads(r.stdout)
+            self.assertEqual(d["status"]["server"], "down")
+            self.assertIsNone(d["repo"])
+            self.assertFalse(d["status"]["autostart"])
+            r = subprocess.run([sys.executable, ADIN, "run", "--help"], capture_output=True, text=True, env=env)
+            self.assertIn("--kind", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
