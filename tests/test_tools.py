@@ -1,5 +1,6 @@
 """Guarded workspace tools and the snapshot store — a temporary git repo per test, no server."""
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -297,6 +298,68 @@ class RestoreRobustTest(RepoCase):
         self.assertFalse((self.repo / "c.py").exists())
 
 
+class RestoreContainmentTest(RepoCase):
+    """Review round 2: restore must never touch files outside the repo, even if the check swaps a dir for a link."""
+
+    def _ext(self):
+        ext = self.root / "ext"
+        (ext / "sub").mkdir(parents=True)
+        (ext / "n.py").write_text("outside n\n")
+        (ext / "sub/m.py").write_text("outside m\n")
+        return ext
+
+    def test_created_paths_under_swapped_dir_left_alone(self):
+        ext = self._ext()
+        ws = self.ws()
+        ws.create("a/n.py", "n\n")
+        ws.create("a/sub/m.py", "m\n")
+        ws.edit("a.py", "return 1", "return 2")
+        shutil.rmtree(self.repo / "a")
+        os.symlink(ext, self.repo / "a")
+        with self.assertRaises(tools.RestoreIncomplete) as cm:
+            ws.restore()
+        self.assertEqual(cm.exception.paths, ["a/n.py", "a/sub/m.py"])
+        self.assertEqual((ext / "n.py").read_text(), "outside n\n")
+        self.assertEqual((ext / "sub/m.py").read_text(), "outside m\n")
+        self.assertEqual((self.repo / "a.py").read_text(), "def f():\n    return 1\n")
+
+    def test_existing_path_under_swapped_dir_left_alone(self):
+        ext = self._ext()
+        os.symlink(ext / "n.py", ext / "link.py")
+        self.write("b/link.py", "orig\n")
+        ws = self.ws()
+        ws.edit("b/link.py", "orig", "model")
+        shutil.rmtree(self.repo / "b")
+        os.symlink(ext, self.repo / "b")
+        with self.assertRaises(tools.RestoreIncomplete) as cm:
+            ws.restore()
+        self.assertEqual(cm.exception.paths, ["b/link.py"])
+        self.assertTrue((ext / "link.py").is_symlink())  # the outside link was not unlinked
+        self.assertEqual((ext / "n.py").read_text(), "outside n\n")
+
+    def test_missing_parent_under_dangling_outside_link_not_created(self):
+        self.write("c/d/e.py", "orig\n")
+        ws = self.ws()
+        ws.edit("c/d/e.py", "orig", "model")
+        shutil.rmtree(self.repo / "c")
+        os.symlink(self.root / "nowhere", self.repo / "c")
+        with self.assertRaises(tools.RestoreIncomplete):
+            ws.restore()
+        self.assertFalse((self.root / "nowhere").exists())
+
+    def test_rollback_under_swapped_dir_left_alone(self):
+        ext = self._ext()
+        ws = self.ws()
+        cp = ws.checkpoint()
+        ws.create("a/n.py", "n\n")
+        shutil.rmtree(self.repo / "a")
+        os.symlink(ext, self.repo / "a")
+        with self.assertRaises(tools.RestoreIncomplete) as cm:
+            ws.rollback(cp)
+        self.assertEqual(cm.exception.paths, ["a/n.py"])
+        self.assertEqual((ext / "n.py").read_text(), "outside n\n")
+
+
 class ProtectWideTest(RepoCase):
     """Review fixes 2-4: the model must not be able to weaken what the check reads."""
 
@@ -336,6 +399,21 @@ class ProtectWideTest(RepoCase):
                          {"src/a.test.ts"})
         self.assertEqual(tools.protected_from_check('pytest "tests/test a.py"', self.repo), {"tests/test a.py"})
         self.assertEqual(tools.protected_from_check("cat /etc/passwd", self.repo), set())
+
+    def test_check_non_test_dir_token_ignored(self):
+        self.write("src/a.py", "x\n")
+        self.write("src/tests/t.py", "x\n")
+        self.assertEqual(tools.protected_from_check("ruff check src", self.repo), set())
+        self.assertEqual(tools.protected_from_check("mypy src && pytest src/tests", self.repo), {"src/tests"})
+        self.assertEqual(tools.protected_from_check("npx eslint src e2e", self.repo), set())  # e2e does not exist
+
+    def test_check_glob_skips_git_and_node_modules(self):
+        self.write("node_modules/p/x.test.ts", "t\n")
+        self.write("x.test.ts", "t\n")
+        self.write("deep/q.test.ts", "t\n")
+        self.assertEqual(tools.protected_from_check("vitest '**/*.test.ts'", self.repo), {"x.test.ts", "deep/q.test.ts"})
+        self.assertEqual(tools.protected_from_check("vitest 'deep/*.test.ts'", self.repo), {"deep/q.test.ts"})
+        self.assertEqual(tools.protected_from_check("vitest '*.test.ts'", self.repo), {"x.test.ts"})
 
     def test_check_never_protects_root_or_cwd_args(self):
         self.write("web/app.test.ts", "t\n")
