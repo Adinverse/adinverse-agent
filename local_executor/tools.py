@@ -414,8 +414,15 @@ class Workspace:
     def _rmdirs(self, keep: List[str]) -> None:
         left = []
         for d in sorted((d for d in self._dirs if d not in keep), key=lambda d: d.count("/"), reverse=True):
+            p = self.root / d
+            real = os.path.realpath(p)
+            # rmdir follows links in parent components: only remove a real dir that is (and resolves) inside the repo.
+            if p.is_symlink() or not self._parent_inside(p) or not real.startswith(str(self.root) + os.sep):
+                if os.path.lexists(p):
+                    left.append(d)  # left untouched; kept listed (its files are reported via RestoreIncomplete)
+                continue
             try:
-                (self.root / d).rmdir()
+                p.rmdir()
             except FileNotFoundError:
                 pass
             except OSError:

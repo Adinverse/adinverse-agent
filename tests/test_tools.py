@@ -323,6 +323,31 @@ class RestoreContainmentTest(RepoCase):
         self.assertEqual((ext / "sub/m.py").read_text(), "outside m\n")
         self.assertEqual((self.repo / "a.py").read_text(), "def f():\n    return 1\n")
 
+    def test_created_dir_under_swapped_dir_not_removed_outside(self):
+        ext = self.root / "ext"
+        (ext / "sub").mkdir(parents=True)  # empty: rmdir through the link would delete it
+        ws = self.ws()
+        ws.create("a/n.py", "n\n")
+        ws.create("a/sub/m.py", "m\n")
+        shutil.rmtree(self.repo / "a")
+        os.symlink(ext, self.repo / "a")
+        with self.assertRaises(tools.RestoreIncomplete) as cm:
+            ws.restore()
+        self.assertEqual(cm.exception.paths, ["a/n.py", "a/sub/m.py"])
+        self.assertTrue((ext / "sub").is_dir())
+        self.assertTrue((self.repo / "a").is_symlink())
+
+    def test_created_dir_replaced_by_link_not_followed(self):
+        ext = self.root / "ext2"
+        ext.mkdir()
+        ws = self.ws()
+        ws.create("a/n.py", "n\n")
+        shutil.rmtree(self.repo / "a")
+        os.symlink(ext, self.repo / "a")  # the created dir itself is now a link (to an empty outside dir)
+        with self.assertRaises(tools.RestoreIncomplete):
+            ws.restore()
+        self.assertTrue(ext.is_dir())
+
     def test_existing_path_under_swapped_dir_left_alone(self):
         ext = self._ext()
         os.symlink(ext / "n.py", ext / "link.py")
