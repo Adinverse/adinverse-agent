@@ -193,6 +193,10 @@ class AgentTest(unittest.TestCase):
         res = agent.run(self.cfg(steps=1, keep=True), ask=Fake([GREEN_EDIT]))
         self.assertEqual(res.outcome, "red")
         self.assertEqual(self.calc(), FIXED)
+        self.assertTrue(res.kept)
+        from local_executor import report
+        self.assertIn("edits kept (--keep)", report.render_text("20261128-101010-abcd", res))
+        self.assertFalse(agent.run(self.cfg(steps=1), ask=Fake([GREEN_EDIT])).kept)
 
     # ---------------------------------------------------------------- ask
 
