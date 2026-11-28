@@ -322,6 +322,16 @@ class TestOther(CliCase):
         self.assertTrue((cfg / "skills" / "adin" / "SKILL.md").exists())
         self.assertIn("SKILL.md", r.stdout)
 
+    def test_visualize_last_after_fake_run(self):
+        self.assertEqual(self.run_green().returncode, 0)
+        r = self.adin("visualize", "--last", "--no-follow")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("╭─ local-executor", r.stdout)
+        self.assertIn("goal: fix total", r.stdout)
+        self.assertIn("⏺ Done — GREEN", r.stdout)
+        self.assertNotIn("\x1b[", r.stdout)
+        self.assertEqual(self.adin("visualize", "--run", "nope", "--no-follow").returncode, 1)
+
     def test_stats_prints(self):
         m = metrics.Meter()
         m.add(1, 1, 0.1)

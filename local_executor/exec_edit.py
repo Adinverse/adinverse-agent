@@ -20,15 +20,14 @@ from concurrent.futures import ThreadPoolExecutor
 import difflib
 import json
 import os
-import shutil
 import sys
-import textwrap
 import time
 import urllib.error
 import urllib.request
 from typing import NamedTuple, Optional
 
-from . import metrics
+from . import metrics, style
+from .style import use_color  # noqa: F401
 from .client import (DEFAULT_SAMPLING, SAMPLING_KEYS, URL, ReasoningLoop, ask_json, is_looping,  # noqa: F401
                      model_name, sampling_params, template_kwargs)
 
@@ -132,49 +131,34 @@ def parse_batch(text: str):
 
 # ---------------------------------------------------------------- rendering
 
-def use_color() -> bool:
-    """NO_COLOR disables, FORCE_COLOR=1 enables (e.g. when piped through tee), else only on a TTY."""
-    if os.environ.get("NO_COLOR"):
-        return False
-    if os.environ.get("FORCE_COLOR", "") not in ("", "0"):
-        return True
-    return sys.stdout.isatty()
-
-
 class View:
     """Claude Code-style transcript. quiet=True prints one line per edit (for agents/logs)."""
-
-    B, DIM, IT, R, G, Y, C, X = "\033[1m", "\033[2m", "\033[3m", "\033[31m", "\033[32m", "\033[33m", "\033[36m", "\033[0m"
-    ORANGE = "\033[38;5;208m"
 
     def __init__(self, quiet: bool, out=None, color=None):
         self.quiet = quiet
         self.out = out or sys.stdout
         self.meter = metrics.Meter()  # ask_json adds every call's usage here
         self.label = None
-        self.width = min(shutil.get_terminal_size((100, 40)).columns, 110) - 2
+        self.width = style.term_width()
         self.col = 0
-        if not (use_color() if color is None else color):
-            for k in ("B", "DIM", "IT", "R", "G", "Y", "C", "X", "ORANGE"):
-                setattr(self, k, "")
+        pal = style.Palette(use_color() if color is None else color)
+        for k in style.CODES:
+            setattr(self, k, getattr(pal, k))
 
     def _print(self, *args, **kw):
         print(*args, file=self.out, **kw)
 
     def _bullet(self, title, color=""):
-        self._print(f"\n{color}⏺{self.X} {self.B}{title}{self.X}")
+        self._print(style.bullet(title, self, color))
 
     def _wrap(self, text):
-        first = True
-        for para in text.split("\n"):
-            for line in textwrap.wrap(para, self.width - 5) or [""]:
-                self._print(f"{self.DIM}{'  ⎿  ' if first else '     '}{self.X}{line}")
-                first = False
+        for line in style.wrap(text, self.width, self):
+            self._print(line)
 
     def header(self, label, rel):
         if self.quiet:
             return
-        self._print(f"\n{self.B}{self.ORANGE}✻ {model_name()}{self.X} {self.DIM}· local executor · {label} · {rel}{self.X}")
+        self._print(style.header(model_name(), label, rel, self))
 
     def task(self, spec):
         if not self.quiet:

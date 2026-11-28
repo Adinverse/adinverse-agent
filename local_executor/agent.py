@@ -493,7 +493,8 @@ def run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWr
             r = _Run(cfg, ask, now, events)
             r.system = system_prompt(cfg.check, sorted(r.ws.protected), (r.repo / ".codegraph").is_dir(), False)
             events.emit("run_start", goal=cfg.goal, check=cfg.check, repo=str(r.repo), hints=cfg.hints,
-                        kind=cfg.kind, caller=_caller(), run_id=r.run_id, label=cfg.label)
+                        kind=cfg.kind, caller=_caller(), run_id=r.run_id, label=cfg.label, pid=os.getpid(),
+                        steps=cfg.steps)
             r.baseline()
             r.system = system_prompt(cfg.check, sorted(r.ws.protected), (r.repo / ".codegraph").is_dir(),
                                      r.keep_green)
