@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 from typing import Iterator
 
 from . import paths
@@ -69,11 +70,15 @@ def read_events(run_id: str) -> list[dict]:
     return [ev for ev in map(_parse, text.splitlines()) if ev]
 
 
-def follow(run_id: str, poll_s: float = 0.2, stop=lambda ev: ev["type"] == "run_end") -> Iterator[dict]:
-    """Yield events as they are appended; only complete lines; ends when stop(ev) is true."""
+def follow(run_id: str, poll_s: float = 0.2, stop=lambda ev: ev["type"] == "run_end",
+           tick=None) -> Iterator[dict]:
+    """Yield events as they are appended; only complete lines; ends when stop(ev) is true.
+    tick(idle_s), if given, runs every poll with the seconds since the last new event; True ends the follow
+    (the escape for a writer that died without run_end)."""
     p = _path(run_id)
     pos = 0
     buf = b""
+    last = time.monotonic()
     while True:
         try:
             with open(p, "rb") as f:
@@ -81,6 +86,8 @@ def follow(run_id: str, poll_s: float = 0.2, stop=lambda ev: ev["type"] == "run_
                 chunk = f.read()
             pos += len(chunk)
             buf += chunk
+            if chunk:
+                last = time.monotonic()
         except OSError:
             pass
         while b"\n" in buf:
@@ -90,6 +97,8 @@ def follow(run_id: str, poll_s: float = 0.2, stop=lambda ev: ev["type"] == "run_
                 yield ev
                 if stop(ev):
                     return
+        if tick is not None and tick(time.monotonic() - last):
+            return
         time.sleep(poll_s)
 
 
@@ -107,3 +116,38 @@ def current_run_id() -> str | None:
         return (paths.home() / "current").read_text().strip() or None
     except OSError:
         return None
+
+
+def pid_alive(pid) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    try:  # a zombie is dead for our purposes
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return True
+
+
+def run_pid(run_id: str):
+    """The writer's pid from the run's run_start event, or None (older runs have none)."""
+    for ev in read_events(run_id)[:3]:
+        if ev.get("type") == "run_start":
+            pid = ev.get("pid")
+            return pid if isinstance(pid, int) else None
+    return None
+
+
+def live_current_run_id() -> str | None:
+    """current_run_id(), unless that run recorded a writer pid that is dead (a stale pointer)."""
+    rid = current_run_id()
+    if rid is None:
+        return None
+    pid = run_pid(rid)
+    return rid if pid is None or pid_alive(pid) else None

@@ -71,6 +71,11 @@ def build_parser() -> argparse.ArgumentParser:
     st = sub.add_parser("stats", help="runs, green rate, retries per label")
     st.add_argument("--since", type=_duration, help="e.g. 7d")
     st.add_argument("--label")
+    vz = sub.add_parser("visualize", help="watch runs live in the terminal (for the human)")
+    g = vz.add_mutually_exclusive_group()
+    g.add_argument("--last", action="store_true", help="the most recent run instead of waiting for the next")
+    g.add_argument("--run", metavar="ID", help="a specific run")
+    vz.add_argument("--no-follow", action="store_true", help="print what is there and exit")
     sub.add_parser("install-instructions", help="install the instructions for Claude (not yet implemented)")
     sub.add_parser("bench", help="benchmark (not yet implemented)")
     return p
@@ -234,6 +239,17 @@ def cmd_stats(a) -> int:
     return 0
 
 
+def cmd_visualize(a) -> int:
+    from . import events, visualize
+    run_id = a.run
+    if a.last and not run_id:
+        run_id = events.latest_run_id()
+        if run_id is None:
+            print("no runs yet")
+            return 1
+    return visualize.watch(run_id, follow=not a.no_follow)
+
+
 def _stub(name: str) -> int:
     print(f"{CMD} {name}: not yet implemented", file=sys.stderr)
     return 4
@@ -274,6 +290,8 @@ def main(argv=None) -> int:
             return server.main([a.action] if a.action else ["status"])
         if a.cmd == "stats":
             return cmd_stats(a)
+        if a.cmd == "visualize":
+            return cmd_visualize(a)
         return _stub(a.cmd)
     except KeyboardInterrupt:
         _say(f"{CMD}: interrupted")
