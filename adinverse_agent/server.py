@@ -6,6 +6,7 @@ ADIN_AUTOSTART=0 (no autostart), ADIN_HOME. The LE_* and LOCAL_EXECUTOR_* names 
 """
 import contextlib
 import fcntl
+import json
 import os
 import shlex
 import signal
@@ -121,8 +122,9 @@ def queued() -> int:
 
 
 @contextlib.contextmanager
-def gpu_lock(wait_s: int, on_wait=None):
+def gpu_lock(wait_s: int, on_wait=None, run_id: str = ""):
     """Exclusive flock on gpu.lock. Raises Busy after wait_s. Waiters are listed in gpu.queue meanwhile.
+    The holder (pid, run_id, start) is recorded in gpu.holder while the lock is held (for `adin stop`).
     Releasing counts as use (last_used is refreshed)."""
     fd = os.open(paths.home() / "gpu.lock", os.O_CREAT | os.O_RDWR, 0o644)
     pid, deadline, queued_up = os.getpid(), time.monotonic() + wait_s, False
@@ -143,15 +145,48 @@ def gpu_lock(wait_s: int, on_wait=None):
         if queued_up:
             _dequeue(pid)
             queued_up = False
+        _write_holder(pid, run_id)
         try:
             yield
         finally:
+            _clear_holder(pid)
             touch()
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         if queued_up:
             _dequeue(pid)
         os.close(fd)
+
+
+def _holder_file() -> Path:
+    return paths.home() / "gpu.holder"
+
+
+def _write_holder(pid: int, run_id: str) -> None:
+    try:
+        tmp = _holder_file().with_suffix(".tmp")
+        tmp.write_text(json.dumps({"pid": pid, "run_id": run_id, "since": time.time()}))
+        os.replace(tmp, _holder_file())
+    except OSError:
+        pass
+
+
+def _clear_holder(pid: int) -> None:
+    try:
+        if json.loads(_holder_file().read_text()).get("pid") == pid:
+            _holder_file().unlink(missing_ok=True)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def holder() -> dict | None:
+    """{pid, run_id, since} of the process holding the GPU lock, or None (no file, or the pid is dead = stale)."""
+    try:
+        h = json.loads(_holder_file().read_text())
+        pid = int(h["pid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return h if _alive(pid) else None
 
 
 def _locked() -> bool:
@@ -263,6 +298,111 @@ def stop() -> bool:
             pass
     pf.unlink(missing_ok=True)  # stale: process gone or not ours
     return subprocess.run(["pkill", "-f", rf"llama-server.*--port {_port()}( |$)"], capture_output=True).returncode == 0
+
+
+def _alive(pid: int) -> bool:
+    """Live and not a zombie."""
+    if not _live(pid):
+        return False
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return True
+
+
+def _cmdline_has(pid: int, *needles: bytes) -> bool:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    return all(n in raw for n in needles)
+
+
+def _wait_gone(pid: int, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while _alive(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def _elapsed(since: float) -> str:
+    s = max(0, int(time.time() - since))
+    return f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
+
+
+def _server_pid() -> int:
+    try:
+        pid = int(_pidfile("server.pid").read_text())
+    except (OSError, ValueError):
+        return 0
+    return pid if _alive(pid) and _is_llama(pid) else 0
+
+
+def _stop_watchdog() -> None:
+    try:
+        pid = int(_pidfile("watchdog.pid").read_text())
+    except (OSError, ValueError):
+        return
+    if pid != os.getpid() and _alive(pid) and _cmdline_has(pid, b"adinverse_agent.server", b"--watchdog"):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    _pidfile("watchdog.pid").unlink(missing_ok=True)
+
+
+def stop_now(wait_s: float = 15.0) -> bool:
+    """Stop the server and its watchdog and wait until the process is gone (SIGKILL to its group after wait_s).
+    Only a pid whose /proc cmdline says llama-server is signalled. True when a server was running."""
+    pid = _server_pid()
+    if pid:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        if not _wait_gone(pid, wait_s):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            _wait_gone(pid, 5)
+        _pidfile("server.pid").unlink(missing_ok=True)
+    elif client.health():
+        stop()  # a server started by hand: the old port-matched fallback
+        pid = -1
+    _stop_watchdog()
+    return bool(pid)
+
+
+def stop_on_demand(force: bool = False, wait_s: float = 15.0) -> tuple[int, str]:
+    """`adin stop [--force]`: (exit code, message). Refuses (5) while a run holds the GPU lock unless forced;
+    forced, the run gets SIGTERM first so it restores its files, then the server is stopped."""
+    running = bool(_server_pid()) or client.health()
+    if not running:
+        return 0, "adin: server not running"
+    h = holder() if _locked() else None
+    if h and not force:
+        return 5, (f"adin: a run is using the model (run {h.get('run_id') or '?'}, {_elapsed(h.get('since', time.time()))}); "
+                   "use --force to stop it anyway")
+    note = ""
+    if h:
+        pid = int(h["pid"])
+        if _cmdline_has(pid, b"adin"):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+            if _wait_gone(pid, wait_s):
+                note = f"stopped run {h.get('run_id') or '?'} (files restored) and the server"
+            else:
+                note = (f"asked run {h.get('run_id') or '?'} to stop but it is still restoring (pid {pid}) "
+                        "-- check its files; the server is stopped")
+        else:
+            note = f"lock holder pid {pid} is not an adin run, left alone; stopped the server"
+    stop_now(wait_s)
+    return 0, "adin: " + (note or "server stopped")
 
 
 def _server_alive() -> bool:

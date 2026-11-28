@@ -361,3 +361,88 @@ class TestOther(CliCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestStop(CliCase):
+    """`adin stop`: a dummy child whose cmdline says llama-server stands in for the server (never port 8090)."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["ADIN_URL"] = "http://127.0.0.1:9"  # closed port: health() is False
+        self.dummy = None
+
+    def tearDown(self):
+        if self.dummy and self.dummy.poll() is None:
+            os.killpg(self.dummy.pid, signal.SIGKILL)
+        if self.dummy:
+            self.dummy.wait()
+
+    def fake_server(self):
+        self.dummy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "llama-server"],
+                                      start_new_session=True)
+        (self.home / "server.pid").write_text(str(self.dummy.pid))
+
+    def hold_lock(self):
+        holder = subprocess.Popen(
+            [sys.executable, "-c", "import sys,time; from adinverse_agent import server\n"
+             "with server.gpu_lock(5, run_id='r-held'):\n print('held', flush=True); time.sleep(60)"],
+            stdout=subprocess.PIPE, text=True, env=self.env, cwd=ROOT)
+        self.addCleanup(lambda: (holder.kill(), holder.wait(), holder.stdout.close()))
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        return holder
+
+    def test_not_running(self):
+        r = self.adin("stop")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "adin: server not running"))
+
+    def test_idle_server_is_stopped(self):
+        self.fake_server()
+        r = self.adin("stop")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "adin: server stopped"), r.stderr)
+        self.assertIsNotNone(self.dummy.wait(timeout=5))
+        self.assertFalse((self.home / "server.pid").exists())
+
+    def test_server_stop_is_an_alias(self):
+        self.fake_server()
+        r = self.adin("server", "stop")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "adin: server stopped"), r.stderr)
+
+    def test_refuses_while_a_run_holds_the_lock(self):
+        self.fake_server()
+        self.hold_lock()
+        r = self.adin("stop")
+        self.assertEqual(r.returncode, 5, r.stderr)
+        self.assertIn("run r-held", r.stdout)
+        self.assertIn("--force", r.stdout)
+        self.assertIsNone(self.dummy.poll())
+
+    def test_stale_holder_is_ignored(self):
+        self.fake_server()
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        (self.home / "gpu.holder").write_text(json.dumps({"pid": dead.pid, "run_id": "old", "since": time.time()}))
+        r = self.adin("stop")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "adin: server stopped"), r.stderr)
+
+    def test_force_interrupts_the_run_and_stops_the_server(self):
+        self.fake_server()
+        env = self.script([EDIT, {"action": "read", "args": {"path": "calc.py"}, "note": "z", "_sleep": 60}],
+                          ADIN_URL="http://127.0.0.1:9")
+        p = subprocess.Popen([sys.executable, ADIN, "run", "fix", "--check", CHECK_CMD], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=env, cwd=self.repo)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        deadline = time.time() + 30
+        while time.time() < deadline and (self.repo / "calc.py").read_text() == BROKEN:
+            time.sleep(0.05)
+        self.assertNotEqual((self.repo / "calc.py").read_text(), BROKEN, "edit never happened")
+        time.sleep(0.3)
+        self.assertEqual(self.adin("stop").returncode, 5)
+        r = self.adin("stop", "--force")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("stopped run", r.stdout)
+        self.assertIn("files restored", r.stdout)
+        out, err = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 130, err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual((self.repo / "calc.py").read_text(), BROKEN)
+        self.assertIsNotNone(self.dummy.wait(timeout=5))

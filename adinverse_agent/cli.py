@@ -71,6 +71,9 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_parser(name, help=text, add_help=False)
     sv = sub.add_parser("server", help="server start|stop|status")
     sv.add_argument("action", nargs="?", choices=["start", "stop", "status"])
+    sv.add_argument("--force", action="store_true", help="with stop: stop it even while a run is using it")
+    sp = sub.add_parser("stop", help="stop the model server now (--force: even while a run is using it)")
+    sp.add_argument("--force", action="store_true", help="interrupt the running run (files restored) and stop")
     st = sub.add_parser("stats", help="runs, green rate, retries per label")
     st.add_argument("--since", type=_duration, help="e.g. 7d")
     st.add_argument("--label")
@@ -236,7 +239,7 @@ def cmd_run(a) -> int:
 
     try:
         try:
-            with server.gpu_lock(wait, on_wait=waiting):
+            with server.gpu_lock(wait, on_wait=waiting, run_id=run_id):
                 state["queue_s"] = time.monotonic() - t_lock
                 if not fake:
                     server.ensure_up()
@@ -379,6 +382,10 @@ def main(argv=None) -> int:
             signal.signal(signal.SIGTERM, _on_sigterm)
         if a.cmd == "run":
             return cmd_run(a)
+        if a.cmd == "stop" or (a.cmd == "server" and a.action == "stop"):
+            code, msg = server.stop_on_demand(a.force)
+            print(msg)
+            return code
         if a.cmd == "server":
             return server.main([a.action] if a.action else ["status"])
         if a.cmd == "capabilities":
