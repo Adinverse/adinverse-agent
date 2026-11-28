@@ -5,8 +5,8 @@ first touch (bytes + mode, or "did not exist"), so `restore` puts the repo back 
 uncommitted work, and removes files and directories the model created.
 """
 import difflib
-import glob as globlib
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -74,8 +74,11 @@ def protected_from_check(check: str, repo: Path) -> set:
 
     def add(path: str) -> None:
         real = os.path.realpath(path)
-        if real.startswith(root + os.sep) and os.path.exists(real):
-            out.add(os.path.relpath(real, root))
+        if not real.startswith(root + os.sep):
+            return
+        rel = os.path.relpath(real, root)
+        if os.path.isfile(real) or (os.path.isdir(real) and _test_dir(rel)):
+            out.add(rel)
 
     skip = False
     for tok in tokens:
@@ -92,11 +95,64 @@ def protected_from_check(check: str, repo: Path) -> set:
                 continue
             full = cand if os.path.isabs(cand) else os.path.join(root, cand)
             if any(c in cand for c in "*?["):
-                for hit in globlib.glob(full, recursive=True):
-                    add(hit)
+                rel = os.path.relpath(os.path.normpath(full), root)
+                if not rel.startswith(".."):
+                    for hit in _glob_repo(root, rel):
+                        add(os.path.join(root, hit))
             else:
                 add(full)
     return out
+
+
+_TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs", "e2e"}
+_GLOB_SKIP = {".git", "node_modules"}
+
+
+def _test_dir(rel: str) -> bool:
+    """Directory tokens are protected only when test-like: `ruff check src` must not freeze the work area."""
+    name = rel.rsplit("/", 1)[-1]
+    return name.lower() in _TEST_DIRS or is_test_path(name)
+
+
+def _glob_regex(pat: str) -> "re.Pattern":
+    out, i = "", 0
+    while i < len(pat):
+        if pat.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif pat.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif pat[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif pat[i] == "?":
+            out, i = out + "[^/]", i + 1
+        elif pat[i] == "[" and "]" in pat[i + 1:]:
+            j = pat.index("]", i + 1)
+            body = pat[i + 1:j]
+            out, i = out + "[" + ("^" + body[1:] if body.startswith("!") else body) + "]", j + 1
+        else:
+            out, i = out + re.escape(pat[i]), i + 1
+    return re.compile(out + r"\Z")
+
+
+def _glob_repo(root: str, pat: str) -> List[str]:
+    """Repo-relative files matching a glob (`**` = any depth), walking from its literal prefix, never into
+    `.git/` or `node_modules/`."""
+    parts = pat.split("/")
+    lit = []
+    for part in parts:
+        if any(c in part for c in "*?["):
+            break
+        lit.append(part)
+    rx = _glob_regex(pat)
+    start = os.path.join(root, *lit) if lit else root
+    hits = []
+    for d, dirs, files in os.walk(start):
+        dirs[:] = [x for x in dirs if x not in _GLOB_SKIP]
+        for f in files:
+            rel = os.path.relpath(os.path.join(d, f), root)
+            if rx.match(rel):
+                hits.append(rel)
+    return hits
 
 
 def _write(path: Path, data: bytes, mode: Optional[int] = None) -> None:
@@ -319,22 +375,31 @@ class Workspace:
                                         f"b/{key}" if p.exists() else "/dev/null")
         return "".join(ln if ln.endswith("\n") else ln + "\n" for ln in out)
 
+    def _parent_inside(self, p: Path) -> bool:
+        """The nearest existing ancestor of `p` must resolve inside the repo (a dir swapped for a symlink to the
+        outside, or a dangling link, fails), so nothing below touches files outside it."""
+        d = p.parent
+        while not os.path.lexists(d) and d != self.root:
+            d = d.parent
+        real = os.path.realpath(d)
+        return real == str(self.root) or real.startswith(str(self.root) + os.sep)
+
     def _put(self, key: str, snap: Snap) -> None:
         p = self.root / key
+        # Containment first: nothing is unlinked, removed or created until the parent is known to be in the repo.
+        if not self._parent_inside(p):
+            raise PermissionError(f"{key}: parent now resolves outside the repo; left untouched")
         if snap is None:  # the run created this path: whatever is there now goes
             if p.is_symlink() or p.is_file():
-                p.unlink()
+                p.unlink()  # a link is removed itself, never followed
             elif p.is_dir():
-                shutil.rmtree(p)
+                shutil.rmtree(p)  # p is a real directory here (not a link); rmtree does not follow inner links
             return
         if p.is_symlink():  # never write through a link the check may have planted
             p.unlink()
         elif p.is_dir():
             raise IsADirectoryError(f"{key} is now a directory")
         p.parent.mkdir(parents=True, exist_ok=True)
-        parent = os.path.realpath(p.parent)
-        if parent != str(self.root) and not parent.startswith(str(self.root) + os.sep):
-            raise PermissionError(f"{key}: parent now resolves outside the repo")
         _write(p, *snap)
 
     def _put_all(self, targets: Dict[str, Snap]) -> Dict[str, str]:
