@@ -1,0 +1,21 @@
+# Example triage guardrails (the v1 rules, moved verbatim).
+# Install: triage.py --repo PATH --preset example  ->  <repo>/.local-executor/triage.toml
+
+# Work that is not "apply a known edit" (unverified findings, races, data loss),
+# and scope that is high effort by definition, whatever the model rates it. Regexes, case-insensitive.
+force_claude_keywords = [
+  'data[- ]loss|needs verification|not reproduced|suspected|\brace\b|root cause:?\s*unknown|waiting for .{0,40}decision',
+  '\bworker\b|\bcron\b|\bnew (endpoint|table|page|service)\b|\b(tabel|table) `?[a-z_]+_[a-z_]+|\bmigration\b|\b(POST|PUT|PATCH|DELETE) /v\d|\bapi/schemas/|\bopenapi\b|bump (the )?\w+ dependency',
+]
+
+# v1 had no path rules; locale files (locales/, /locales/, /i18n/) are never counted as source files.
+force_claude_paths = []
+
+other_repos = ["web-app", "ledger", "core-v2", "backend-api", "acme-core", "acme-sync", "importer",
+               "callbacks", "jobs", "notifications", "providers", "users", "payments", "logs", "infra"]
+# Names that are also ordinary words in tickets; only flagged when written as a repo (`payments/`, "payments repo").
+other_repos_ambiguous = ["users", "payments", "logs", "providers", "notifications", "infra"]
+
+# In the frontend repo, backend words mean the ticket needs another repo.
+frontend_repos = ["web-app"]
+frontend_only_keywords = ['\.go\b', '\bbackend\b', '\bdatabase\b', '\bmigration\b', '\bendpoint\b']
