@@ -186,6 +186,11 @@ save the user's tokens; the user calls it directly only sometimes. So:
   Example: `src/cart/total.ts:10-42 — total(items): number, sums price*qty · money is integer cents, format with
   fmtMoney (src/lib/money.ts:5) · tests: vitest, fixtures in src/cart/__fixtures__ · don't touch tax.ts`.
   `le capabilities` states the budget, and the report says how much of it was used.
+- **Setup once: `adin init`** (user's request, 2026-11-28; the command is `adin`). In a repo: health checks, creates the
+  per-repo dir (git-excluded), seeds notes deterministically (languages, package manager, test/lint/typecheck commands from
+  manifests, layout, pointers to CLAUDE.md/AGENTS.md/README), optional `--learn` (the local model distils ≤ 10 conventions
+  from those docs) and `--preset NAME`, idempotent, never overwrites user-edited notes; prints the suggested `--check`
+  commands. `adin init --global`: symlink, agent instructions, model/server checks.
 - **Watching it work: `le visualize`** (user's request, 2026-11-28). Callers are AIs, so progress normally
   lands only in their context. Every run therefore writes an event stream (`runs/<id>/events.jsonl`: run start
   with goal/check/repo/caller, queued, server starting, baseline, each model action with its note, tool result,
