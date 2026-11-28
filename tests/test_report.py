@@ -45,6 +45,12 @@ class ReportTest(unittest.TestCase):
         self.assertLessEqual(len(lines), 40)
         self.assertNotIn("\x1b", text)
 
+    def test_unrestored_reason_shown(self):
+        res = result(**RED, unrestored=["a.py", "b.py"], unrestored_why={"a.py": "changed outside the run"})
+        self.assertIn("⚠ not restored: a.py (changed outside the run), b.py", report.render_text(RID, res))
+        data = json.loads(report.render_json(RID, res))
+        self.assertEqual(data["unrestored_why"], {"a.py": "changed outside the run"})
+
     def test_text_red_shape(self):
         text = report.render_text(RID, result(**RED))
         lines = text.splitlines()

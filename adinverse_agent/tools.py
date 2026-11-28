@@ -2,9 +2,11 @@
 
 Every path goes through `resolve` (deny list, repo-root containment, symlinks resolved). Writes snapshot the file on
 first touch (bytes + mode, or "did not exist"), so `restore` puts the repo back exactly, including the user's prior
-uncommitted work, and removes files and directories the model created.
+uncommitted work, and removes files and directories the model created. A file whose content is no longer what the
+tool last wrote (someone edited it during the run) is never overwritten: restore/rollback skip it and report it.
 """
 import difflib
+import hashlib
 import os
 import re
 import shlex
@@ -27,6 +29,7 @@ SYMBOLS_TIMEOUT = 30
 LIST_CAP = 200
 
 Snap = Optional[Tuple[bytes, int]]  # (bytes, mode), or None when the file did not exist
+CHANGED_OUTSIDE = "changed outside the run"
 
 
 class Denied(Exception):
@@ -233,6 +236,7 @@ class Workspace:
                     if ln and not ln.startswith("#"):
                         self.deny.append(ln)
         self._snaps: Dict[str, Snap] = {}
+        self._written: Dict[str, str] = {}  # key -> sha256 of the bytes the tool last wrote there
         self._dirs: List[str] = []  # directories the model created, in creation order
 
     # ---- paths -------------------------------------------------------------------------------------------------
@@ -417,7 +421,7 @@ class Workspace:
                 raise EditRejected(f"old_str matches {res.matches} places in {path}; add surrounding lines to make it unique")
             raise EditRejected(f"old_str not found in {path}; read the file and copy the exact lines")
         self._snapshot(key, p)
-        _write(p, res.new_src.encode("utf-8"))
+        self._own_write(key, p, res.new_src.encode("utf-8"))
         return f"edited {key}" + (" (matched ignoring indentation; re-indented)" if lenient else "")
 
     def create(self, path: str, content: str) -> str:
@@ -433,8 +437,24 @@ class Workspace:
             d.mkdir()
             self._dirs.append(self._rel(d))
         self._snapshot(key, p)
-        _write(p, content.encode("utf-8"))
+        self._own_write(key, p, content.encode("utf-8"))
         return f"created {key} ({len(content.splitlines())} lines)"
+
+    def _own_write(self, key: str, p: Path, data: bytes, mode: Optional[int] = None) -> None:
+        _write(p, data, mode)
+        self._written[key] = hashlib.sha256(data).hexdigest()
+
+    def _changed_outside(self, key: str) -> bool:
+        """The path is a regular file whose bytes differ from what the tool last wrote there. Other states (gone,
+        a directory, a symlink) are the check's doing or unreadable and keep the usual restore handling."""
+        want = self._written.get(key)
+        p = self.root / key
+        if want is None or p.is_symlink() or not p.is_file():
+            return False
+        try:
+            return hashlib.sha256(p.read_bytes()).hexdigest() != want
+        except OSError:
+            return False
 
     # ---- snapshot store ----------------------------------------------------------------------------------------
 
@@ -476,17 +496,21 @@ class Workspace:
                 p.unlink()  # a link is removed itself, never followed
             elif p.is_dir():
                 shutil.rmtree(p)  # p is a real directory here (not a link); rmtree does not follow inner links
+            self._written.pop(key, None)
             return
         if p.is_symlink():  # never write through a link the check may have planted
             p.unlink()
         elif p.is_dir():
             raise IsADirectoryError(f"{key} is now a directory")
         p.parent.mkdir(parents=True, exist_ok=True)
-        _write(p, *snap)
+        self._own_write(key, p, *snap)
 
     def _put_all(self, targets: Dict[str, Snap]) -> Dict[str, str]:
         errors = {}
         for key, snap in targets.items():
+            if self._changed_outside(key):
+                errors[key] = CHANGED_OUTSIDE  # someone edited it during the run: theirs wins, it stays reported
+                continue
             try:
                 self._put(key, snap)
             except OSError as e:
@@ -516,6 +540,7 @@ class Workspace:
         errors = self._put_all(dict(self._snaps))
         self._rmdirs([])
         self._snaps = {k: v for k, v in self._snaps.items() if k in errors}
+        self._written = {k: v for k, v in self._written.items() if k in errors}
         if errors:
             raise RestoreIncomplete(errors)
 
@@ -537,6 +562,7 @@ class Workspace:
         for key in list(self._snaps):
             if key not in cp["files"] and key not in errors:
                 del self._snaps[key]
+                self._written.pop(key, None)
         self._rmdirs(cp["dirs"])
         if errors:
             raise RestoreIncomplete(errors)

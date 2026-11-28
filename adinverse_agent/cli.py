@@ -273,12 +273,13 @@ def cmd_run(a) -> int:
         q = state["queue_s"] if state["started"] else time.monotonic() - t_lock
         _metrics(cfg, run_id, "failed", "interrupted", q, started=began)
         unrestored = list(getattr(e, "unrestored", []) or [])
+        why = dict(getattr(e, "unrestored_why", {}) or {})
         msg = f"{CMD}: INTERRUPTED — {what} (run {run_id})"
         if a.json:
             print(json.dumps({"run_id": run_id, "outcome": "interrupted", "exit_code": 130, "message": msg,
-                              "unrestored": unrestored}))
+                              "unrestored": unrestored, "unrestored_why": why}))
         else:
-            print(msg + (f"\n⚠ not restored: {', '.join(unrestored)}" if unrestored else ""))
+            print(msg + (f"\n⚠ not restored: {report.unrestored_text(unrestored, why)}" if unrestored else ""))
         return 130
     except Exception as e:  # noqa: BLE001 — a crash is a one-line report, not a traceback on stdout
         traceback.print_exc(file=sys.stderr)

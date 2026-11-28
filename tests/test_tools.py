@@ -331,6 +331,53 @@ class RestoreRobustTest(RepoCase):
         self.assertFalse((self.repo / "c.py").exists())
 
 
+class ConcurrentEditTest(RepoCase):
+    """Never clobber an edit made outside the run: restore/rollback skip a file whose content is not what the tool
+    last wrote, and report it."""
+
+    def test_restore_skips_file_changed_outside(self):
+        self.write("b.py", "b = 1\n")
+        ws = self.ws()
+        ws.edit("a.py", "return 1", "return 2")
+        ws.edit("b.py", "b = 1", "b = 2")
+        self.write("a.py", "def f():\n    return 'user'\n")  # the user saved the file mid-run
+        with self.assertRaises(tools.RestoreIncomplete) as cm:
+            ws.restore()
+        self.assertEqual(cm.exception.errors, {"a.py": tools.CHANGED_OUTSIDE})
+        self.assertEqual(tools.CHANGED_OUTSIDE, "changed outside the run")
+        self.assertEqual((self.repo / "a.py").read_text(), "def f():\n    return 'user'\n")
+        self.assertEqual((self.repo / "b.py").read_text(), "b = 1\n")
+
+    def test_restore_keeps_created_file_changed_outside(self):
+        ws = self.ws()
+        ws.create("c.py", "c = 1\n")
+        self.write("c.py", "c = 'user'\n")
+        with self.assertRaises(tools.RestoreIncomplete) as cm:
+            ws.restore()
+        self.assertEqual(cm.exception.paths, ["c.py"])
+        self.assertEqual((self.repo / "c.py").read_text(), "c = 'user'\n")
+
+    def test_rollback_skips_file_changed_outside(self):
+        ws = self.ws()
+        ws.edit("a.py", "return 1", "return 2")
+        cp = ws.checkpoint()
+        ws.edit("a.py", "return 2", "return 3")
+        self.write("a.py", "user\n")
+        with self.assertRaises(tools.RestoreIncomplete) as cm:
+            ws.rollback(cp)
+        self.assertEqual(cm.exception.errors, {"a.py": tools.CHANGED_OUTSIDE})
+        self.assertEqual((self.repo / "a.py").read_text(), "user\n")
+
+    def test_rolled_back_content_counts_as_tool_written(self):
+        ws = self.ws()
+        ws.edit("a.py", "return 1", "return 2")
+        cp = ws.checkpoint()
+        ws.edit("a.py", "return 2", "return 3")
+        ws.rollback(cp)
+        ws.restore()  # what rollback wrote is the tool's own: no complaint
+        self.assertEqual((self.repo / "a.py").read_text(), "def f():\n    return 1\n")
+
+
 class RestoreContainmentTest(RepoCase):
     """Review round 2: restore must never touch files outside the repo, even if the check swaps a dir for a link."""
 

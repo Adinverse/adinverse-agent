@@ -22,7 +22,8 @@ from .digest import filter_noise
 from .events import NullWriter
 from .prompts import ACTION_SCHEMA, ACTIONS, goal_block, memory_block, system_prompt
 from .task import failure_score, run_test
-from .tools import Denied, EditRejected, RestoreIncomplete, Unavailable, Workspace, is_test_path, protected_from_check
+from .tools import (CHANGED_OUTSIDE, Denied, EditRejected, RestoreIncomplete, Unavailable, Workspace, is_test_path,
+                    protected_from_check)
 
 CTX_TOKENS = 49152
 MAX_TOKENS = 4096
@@ -79,6 +80,7 @@ class RunResult:
     brief_cut: bool
     unrestored: List[str] = field(default_factory=list)  # paths restore could not put back (RestoreIncomplete)
     kept: bool = False  # cfg.keep: a non-green run left its edits on disk
+    unrestored_why: dict = field(default_factory=dict)  # path -> reason, only for "changed outside the run"
 
 
 # ---------------------------------------------------------------- fake model for the CLI subprocess tests
@@ -450,7 +452,7 @@ class _Run:
     def settle(self, restore: bool):
         """Diff and file stats (best effort), then restore unless green or kept. The restore runs even when the
         diff fails, and a partial restore is reported in `unrestored`, never raised."""
-        self.diff, self.files, self.unrestored = "", [], []
+        self.diff, self.files, self.unrestored, self.unrestored_why = "", [], [], {}
         self.test_edits = [k for k in self.ws.touched() if is_test_path(k)]
         try:
             self.diff = self.ws.diff()
@@ -463,6 +465,7 @@ class _Run:
                     self.ws.restore()
                 except RestoreIncomplete as e:
                     self.unrestored = e.paths
+                    self.unrestored_why = {k: v for k, v in e.errors.items() if v == CHANGED_OUTSIDE}
                 except Exception as e:  # noqa: BLE001
                     self.unrestored = self.ws.touched() or [f"? ({type(e).__name__}: {e})"]
 
@@ -571,14 +574,17 @@ def run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWr
         err = KeyboardInterrupt("adin run interrupted; touched files restored" + (
             f" except {', '.join(r.unrestored)}" if r.unrestored else ""))
         err.unrestored = list(r.unrestored)
+        err.unrestored_why = dict(r.unrestored_why)
         raise err
     check_summary = r.last_check
     if r.run_note:
         check_summary = f"{r.run_note}; last check: {r.last_check}" if r.last_check else r.run_note
     if r.unrestored:
-        log.append(f"could not restore: {', '.join(r.unrestored)}")
+        log.append("could not restore: " + ", ".join(
+            f"{k} ({r.unrestored_why[k]})" if k in r.unrestored_why else k for k in r.unrestored))
     return RunResult(outcome=r.outcome, exit_code=exit_code, steps=r.steps, checks=r.checks, seconds=seconds,
                      usage=r.usage, files=r.files, check_summary=check_summary,
                      model_summary=r.model_summary or r.last_note, question=r.question, log=log,
                      diff=r.diff, test_edits=r.test_edits, keep_green=r.keep_green, brief_tokens=r.ctx.brief_tokens,
-                     brief_cut=r.ctx.brief_cut, unrestored=r.unrestored, kept=cfg.keep)
+                     brief_cut=r.ctx.brief_cut, unrestored=r.unrestored, kept=cfg.keep,
+                     unrestored_why=r.unrestored_why)

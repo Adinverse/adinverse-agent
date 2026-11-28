@@ -30,6 +30,8 @@ the whole edit loop. Use it for work a command can verify.
 8. Slow check or big task: run in the background, or pass a short `--wait`. Defaults `--wait 30m` plus
    `--timeout 20m` can block one call for about 50 minutes.
 9. Never start or stop the server by hand; `adin run` starts it and it stops itself after 10 idle minutes.
+10. Don't edit files in the repo while a run is going. A file changed outside the run is never restored; the report
+    lists it as `⚠ not restored: <path> (changed outside the run)`.
 
 ## Commands
 

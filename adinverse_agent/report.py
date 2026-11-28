@@ -82,6 +82,12 @@ def _file(f) -> str:
     return s + " (new)" if created else s
 
 
+def unrestored_text(paths, why=None) -> str:
+    """`a.py (changed outside the run), b.py` for the `⚠ not restored:` line."""
+    why = why or {}
+    return ", ".join(f"{_one(u, 120)} ({why[u]})" if u in why else _one(u, 120) for u in paths)
+
+
 def render_text(run_id: str, res: RunResult) -> str:
     """Fixed-shape report, at most 40 lines, no colour. Warnings, brief, diff and run lines are never trimmed."""
     tokens = sum(res.usage[:2])
@@ -109,7 +115,7 @@ def render_text(run_id: str, res: RunResult) -> str:
         tail.append("⚠ brief cut at 3k tokens — keep it shorter")
     if res.outcome != "green":
         if res.unrestored:
-            tail.append(f"⚠ not restored: {', '.join(_one(u, 120) for u in res.unrestored)}")
+            tail.append(f"⚠ not restored: {unrestored_text(res.unrestored, res.unrestored_why)}")
         elif res.kept:
             tail.append("edits kept (--keep)")
         elif res.files:
@@ -143,5 +149,6 @@ def render_json(run_id: str, res: RunResult) -> str:
         "check_detail": res.check_summary, "summary": res.model_summary, "question": res.question,
         "diff_path": str(_dir(run_id) / "diff"), "test_edits": res.test_edits,
         "brief_tokens": res.brief_tokens, "brief_cut": res.brief_cut, "unrestored": res.unrestored,
+        "unrestored_why": res.unrestored_why,
         "restored": res.outcome != "green" and not res.kept and not res.unrestored,
     }, ensure_ascii=False)
