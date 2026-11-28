@@ -16,6 +16,7 @@ import glob
 import json
 import os
 import sys
+from pathlib import Path
 from datetime import datetime, timedelta
 from typing import NamedTuple, Optional
 
@@ -99,6 +100,87 @@ def read_lines(path, subagents):
     for f in files:
         with open(f, errors="replace") as fh:
             yield from fh
+
+
+DEFAULT_PROJECTS_ROOT = Path("~/.claude-work/projects")
+
+
+def find_session_for_run(run_id: str, projects_root: Path = DEFAULT_PROJECTS_ROOT):
+    """The newest session <projects_root>/*/*.jsonl that mentions run_id (subagent transcripts excluded)."""
+    root = Path(projects_root).expanduser()
+    hits = []
+    for f in root.glob("*/*.jsonl"):
+        try:
+            with open(f, errors="replace") as fh:
+                if any(run_id in line for line in fh):
+                    hits.append(f)
+        except OSError:
+            continue
+    return max(hits, key=lambda f: f.stat().st_mtime) if hits else None
+
+
+def _entries(path):
+    out = []
+    with open(path, errors="replace") as fh:
+        for line in fh:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(d, dict):
+                out.append(d)
+    return out
+
+
+def _blocks(d):
+    c = (d.get("message") or {}).get("content")
+    return [b for b in c if isinstance(b, dict)] if isinstance(c, list) else []
+
+
+def _is_user_prompt(d):
+    """A user entry whose content is not only tool_result blocks."""
+    if d.get("type") != "user":
+        return False
+    c = (d.get("message") or {}).get("content")
+    if isinstance(c, str):
+        return True
+    return isinstance(c, list) and not (c and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in c))
+
+
+def delegation_cost(session, run_id: str, local_rows=None) -> dict:
+    """Claude turns around one `le run`: from the user prompt before the call to the next user prompt.
+
+    turns_before_call counts API responses from that prompt up to and including the one that called le run;
+    turns_after_report those after the report (the line `run: <id>`) until the next prompt. None when the run
+    is not in the session. local_rows: metrics rows (default: metrics file), summed by run_id.
+    """
+    es = _entries(session)
+    res = next((i for i, d in enumerate(es) if d.get("type") == "user" and not _is_user_prompt(d)
+                and run_id in json.dumps(_blocks(d))), None)
+    if local_rows is None:
+        local_rows = metrics.load(metrics.metrics_path() or "")
+    local = sum((r.get("prompt_tokens") or 0) + (r.get("completion_tokens") or 0)
+                for r in local_rows if r.get("run_id") == run_id)
+    if res is None:
+        return {"turns_before_call": None, "turns_after_report": None, "claude_tokens": 0, "local_tokens": local}
+    tids = {b.get("tool_use_id") for b in _blocks(es[res]) if run_id in json.dumps(b)}
+    call = next((i for i in range(res, -1, -1) if es[i].get("type") == "assistant"
+                 and any(b.get("type") == "tool_use" and b.get("id") in tids for b in _blocks(es[i]))), res)
+    start = next((i for i in range(call, -1, -1) if _is_user_prompt(es[i])), 0)
+    end = next((i for i in range(res + 1, len(es)) if _is_user_prompt(es[i])), len(es))
+
+    def ids(a, b):
+        seen = []
+        for d in es[a:b]:
+            mid = (d.get("message") or {}).get("id")
+            if d.get("type") == "assistant" and mid and mid not in seen:
+                seen.append(mid)
+        return seen
+
+    before, after = ids(start, call + 1), [m for m in ids(res + 1, end) if m not in ids(start, call + 1)]
+    window = [json.dumps(d) for d in es[start:end]]
+    return {"turns_before_call": len(before), "turns_after_report": len(after),
+            "claude_tokens": parse_transcript(window).total, "local_tokens": local}
 
 
 def main(argv=None):
