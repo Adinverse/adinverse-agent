@@ -355,6 +355,16 @@ class AgentTest(unittest.TestCase):
 
     # ---------------------------------------------------------------- interruption (Review Focus 1, in-process)
 
+    def test_file_edited_outside_the_run_is_not_restored(self):
+        def user_saves():
+            (self.repo / "calc.py").write_text("# mine\n" + BROKEN)
+            return READ
+        res = agent.run(self.cfg(steps=3), ask=Fake([GREEN_EDIT, user_saves, READ]))
+        self.assertEqual(res.outcome, "red")
+        self.assertEqual(self.calc(), "# mine\n" + BROKEN)
+        self.assertEqual(res.unrestored, ["calc.py"])
+        self.assertEqual(res.unrestored_why, {"calc.py": "changed outside the run"})
+
     def test_keyboard_interrupt_restores(self):
         created = {"action": "create", "args": {"path": "newdir/extra.py", "content": "Y = 1\n"}, "note": ""}
         rec = Recorder()
