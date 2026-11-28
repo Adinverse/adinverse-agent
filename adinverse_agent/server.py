@@ -495,8 +495,10 @@ def watchdog_loop() -> int:
         if not _server_alive():
             return 0
         if watchdog_tick(time.time(), last_used(), _locked()):
-            stop()
-            return 0
+            # Under the GPU lock (no run can start using it meanwhile), waiting until the process is gone. A run
+            # that took the lock since the check wins: skip this tick.
+            if _stop_under_lock(15, 0):
+                return 0
 
 
 def main(argv=None) -> int:
