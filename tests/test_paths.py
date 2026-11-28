@@ -107,6 +107,12 @@ class DataDirTest(unittest.TestCase):
             self.assertEqual(paths.home(), old)
         self.assertIn("server.pid", err.getvalue())
 
+    def test_absurd_pid_in_queue_is_not_live(self):
+        old = self.base / "local-executor"
+        old.mkdir()
+        (old / "gpu.queue").write_text("9" * 40 + "\n")
+        self.assertEqual(paths.home(), self.base / "adinverse-agent")
+
     def test_dead_server_pid_does_not_block(self):
         old = self.base / "local-executor"
         old.mkdir()
@@ -149,6 +155,15 @@ class DataDirTest(unittest.TestCase):
     def test_metrics_path_follows_the_data_dir(self):
         from adinverse_agent import metrics
         self.assertEqual(metrics.metrics_path(), str(self.base / "adinverse-agent/metrics.jsonl"))
+
+
+    def test_unlockable_parent_falls_back_without_crashing(self):
+        base = self.base
+        (base / "local-executor").mkdir()
+        with mock.patch.object(paths.os, "open", side_effect=PermissionError("no")):
+            self.assertEqual(paths.data_dir(), base / "local-executor")
+        (base / "local-executor").rmdir()
+        self.assertEqual(paths.data_dir(), base / "adinverse-agent")
 
 
 class RepoDirTest(unittest.TestCase):
@@ -241,6 +256,33 @@ class RepoDirTest(unittest.TestCase):
             self.assertEqual(paths.write_dir(self.repo), self.repo / ".adin")
         self.assertTrue((self.repo / ".adin/winner").exists())
         self.assertEqual([p.name for p in self.repo.iterdir() if p.name.startswith(".adin-copy")], [])
+
+    def test_stale_copy_dirs_are_swept_and_fresh_kept(self):
+        stale, fresh = self.repo / ".adin-copy-old", self.repo / ".adin-copy-new"
+        stale.mkdir(); fresh.mkdir()
+        os.utime(stale, (1, 1))
+        (self.repo / ".local-executor").mkdir()
+        paths.write_dir(self.repo)
+        self.assertFalse(stale.exists())
+        self.assertTrue(fresh.exists())
+
+    def test_copy_dir_is_git_excluded_before_copying(self):
+        (self.repo / ".local-executor").mkdir()
+        seen = []
+        real = paths.shutil.copytree
+
+        def spy(src, dst, **kw):
+            seen.append((self.repo / ".git/info/exclude").read_text())
+            return real(src, dst, **kw)
+        with mock.patch.object(paths.shutil, "copytree", spy):
+            paths.write_dir(self.repo)
+        self.assertIn(".adin-copy-*/", seen[0].splitlines())
+
+    def test_model_cannot_touch_copy_dir_and_case_is_ignored(self):
+        ws = tools.Workspace(self.repo, set(), [])
+        for rel in (".adin-copy-abc/x", ".ADIN/x", ".Local-Executor/x", ".Adin-Copy-q"):
+            with self.assertRaises(tools.Denied):
+                ws.resolve(rel)
 
     def test_preset_adds_the_exclude_line(self):
         triage.install_preset("example", self.repo)

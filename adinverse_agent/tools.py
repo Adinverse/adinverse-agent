@@ -236,7 +236,8 @@ class Workspace:
         if rel in ("", "."):
             return False
         parts = rel.split("/")
-        if ".git" in (p.lower() for p in parts) or any(p in paths.REPO_DIRS for p in parts):
+        lows = [p.lower() for p in parts]
+        if ".git" in lows or any(p in paths.REPO_DIRS or p.startswith(paths.COPY_PREFIX) for p in lows):
             return True  # the agent's own per-repo dirs (notes, deny, ...) are never the model's to read or write
         for part in parts:
             low = part.lower()
