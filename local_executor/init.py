@@ -294,5 +294,5 @@ def init_global() -> str:
         lines.append("install: run after Task 11")
     else:
         out = install.install()
-        lines.append("install: done" if out is None else str(out))
+        lines.append("install: " + (", ".join(out) if isinstance(out, (list, tuple)) else "done" if out is None else str(out)) if out != [] else "install: nothing written")
     return "\n".join(lines)
