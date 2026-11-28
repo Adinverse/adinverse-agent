@@ -1,4 +1,4 @@
-"""The `le run` loop: the local model explores, edits and runs the check until green; red restores every file.
+"""The `adin run` loop: the local model explores, edits and runs the check until green; red restores every file.
 
 Every exit path (green, red, ask, server down, step/time limit, SIGTERM/SIGINT, a crash) goes through one
 `finally` that restores the touched files (unless green or --keep) before anything else happens.
@@ -520,7 +520,7 @@ def run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWr
                     except Exception:  # noqa: BLE001 — never mask the original error
                         pass
         if r is None:  # interrupted before anything was touched
-            raise KeyboardInterrupt("le run interrupted before it started")
+            raise KeyboardInterrupt("adin run interrupted before it started")
         # A signal after settle only skips the extras: the outcome is known and the files are already as reported.
         late = r.signalled
         log = list(cfg.resume_log or []) + [s.compact for s in r.ctx.steps]
@@ -552,7 +552,7 @@ def run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWr
             for s, h in old.items():
                 signal.signal(s, h)
     if interrupted:
-        raise KeyboardInterrupt("le run interrupted; touched files restored" + (
+        raise KeyboardInterrupt("adin run interrupted; touched files restored" + (
             f" except {', '.join(r.unrestored)}" if r.unrestored else ""))
     check_summary = r.last_check
     if r.run_note:
