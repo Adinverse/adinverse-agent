@@ -77,6 +77,11 @@ def build_parser() -> argparse.ArgumentParser:
     cp = sub.add_parser("capabilities", help="what you can delegate to adin, its track record and live status")
     cp.add_argument("--json", action="store_true")
     cp.add_argument("--repo", help="git repo to describe (default: the one containing cwd, if any)")
+    i = sub.add_parser("init", help="set up this repo (notes, presets) or the machine (--global)")
+    i.add_argument("--learn", action="store_true", help="ask the model for conventions from the repo's docs")
+    i.add_argument("--preset", help="install a triage preset (e.g. bukumed)")
+    i.add_argument("--global", dest="global_", action="store_true", help="check/provision the machine")
+    i.add_argument("--repo", default=".", help="git repo (default: cwd)")
     sub.add_parser("install-instructions", help="install the instructions for Claude (not yet implemented)")
     sub.add_parser("bench", help="benchmark (not yet implemented)")
     return p
@@ -302,6 +307,19 @@ def cmd_stats(a) -> int:
     return 0
 
 
+def cmd_init(a) -> int:
+    from . import init
+    if a.global_:
+        print(init.init_global())
+        return 0
+    try:
+        print(init.init_repo(Path(a.repo).expanduser().resolve(), learn_docs=a.learn, preset=a.preset))
+    except init.NotGitRepo as e:
+        print(e)
+        return 4
+    return 0
+
+
 def _stub(name: str) -> int:
     print(f"{CMD} {name}: not yet implemented", file=sys.stderr)
     return 4
@@ -344,6 +362,8 @@ def main(argv=None) -> int:
             return cmd_capabilities(a)
         if a.cmd == "stats":
             return cmd_stats(a)
+        if a.cmd == "init":
+            return cmd_init(a)
         return _stub(a.cmd)
     except KeyboardInterrupt:
         _say(f"{CMD}: interrupted")
