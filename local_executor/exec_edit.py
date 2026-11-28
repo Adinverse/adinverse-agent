@@ -29,21 +29,9 @@ import urllib.request
 from typing import NamedTuple, Optional
 
 from . import metrics
+from .client import (DEFAULT_SAMPLING, SAMPLING_KEYS, URL, ReasoningLoop, ask_json, is_looping,  # noqa: F401
+                     model_name, sampling_params, template_kwargs)
 
-URL = os.environ.get("LOCAL_EXECUTOR_URL", "http://127.0.0.1:8090/v1/chat/completions")
-_MODEL_NAME = None
-
-
-def model_name() -> str:
-    """Name of the model the server runs (from /v1/models, cached), for transcript headers."""
-    global _MODEL_NAME
-    if _MODEL_NAME is None:
-        try:
-            with urllib.request.urlopen(URL.replace("/chat/completions", "/models"), timeout=1) as r:
-                _MODEL_NAME = json.load(r)["data"][0]["id"].removesuffix(".gguf")
-        except Exception:  # noqa: BLE001 — a header must never break a run
-            _MODEL_NAME = "local model"
-    return _MODEL_NAME
 DEFAULT_BEFORE = 200
 DEFAULT_SPAN = 450
 SYSTEM_PROMPT = (
@@ -273,88 +261,6 @@ class View:
 def ask_model(spec, path, snippet, view, temperature=0.0):
     user = f"SPEC:\n{spec}\n\nSNIPPET of {path}:\n```\n{snippet}\n```"
     return ask_json(SYSTEM_PROMPT, user, SCHEMA, view, temperature=temperature)
-
-
-class ReasoningLoop(ValueError):
-    """The model's reasoning started repeating itself; the stream was cut before it wasted max_tokens."""
-
-
-def is_looping(text: str, window: int = 60, repeats: int = 4, horizon: int = 1500) -> bool:
-    """True when the last `window` chars occur `repeats`+ times in the last `horizon` chars."""
-    if len(text) < window * repeats:
-        return False
-    return text[-horizon:].count(text[-window:]) >= repeats
-
-
-DEFAULT_SAMPLING = {"frequency_penalty": 0.3}
-SAMPLING_KEYS = {"repeat_penalty", "repeat_last_n", "presence_penalty", "frequency_penalty", "top_p", "top_k",
-                 "min_p", "dry_multiplier", "dry_base", "dry_allowed_length", "dry_penalty_last_n"}
-
-
-def sampling_params() -> dict:
-    """Extra llama.cpp sampling fields from LOCAL_EXECUTOR_SAMPLING (JSON), e.g. '{"repeat_penalty": 1.1}'.
-    Unknown keys are dropped so the env cannot change the prompt, schema or token limits. Unset = DEFAULT_SAMPLING
-    (won the bench, see README "Reasoning loops"); set it to '' to send plain sampling."""
-    if "LOCAL_EXECUTOR_SAMPLING" not in os.environ:
-        return dict(DEFAULT_SAMPLING)
-    raw = os.environ["LOCAL_EXECUTOR_SAMPLING"].strip()
-    if not raw:
-        return {}
-    try:
-        d = json.loads(raw)
-    except ValueError as e:
-        raise ValueError(f"LOCAL_EXECUTOR_SAMPLING is not JSON: {raw!r}") from e
-    return {k: v for k, v in d.items() if k in SAMPLING_KEYS}
-
-
-def template_kwargs(effort: str) -> dict:
-    """chat_template_kwargs for whichever model the server runs: gpt-oss reads reasoning_effort, Qwen3 reads
-    enable_thinking (off: 96% first-try vs 50% with thinking on the bench, 8x faster); each template ignores the
-    other's key. LOCAL_EXECUTOR_TEMPLATE_KWARGS (JSON) overrides, e.g. '{"enable_thinking": true}'."""
-    extra = os.environ.get("LOCAL_EXECUTOR_TEMPLATE_KWARGS", "").strip()
-    return {"reasoning_effort": effort, "enable_thinking": False, **(json.loads(extra) if extra else {})}
-
-
-def ask_json(system, user, schema, view, name="out", max_tokens=2000, effort="low", temperature=0.0):
-    """Stream one schema-constrained JSON answer; reasoning goes to view.thinking(). Raises ReasoningLoop when
-    the reasoning repeats itself (gpt-oss at temperature 0 sometimes loops one sentence until max_tokens)."""
-    body = {
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        "temperature": temperature, "max_tokens": max_tokens, "stream": True, "stream_options": {"include_usage": True},
-        "reasoning_effort": effort, "chat_template_kwargs": template_kwargs(effort),
-        "response_format": {"type": "json_schema", "json_schema": {"name": name, "schema": schema}},
-        **sampling_params(),
-    }
-    req = urllib.request.Request(URL, json.dumps(body).encode(), {"Content-Type": "application/json"})
-    content, reasoning, usage, t0 = "", "", None, time.time()
-    view.thinking_start()
-    with urllib.request.urlopen(req, timeout=300) as resp:
-        for raw in resp:
-            line = raw.decode().strip()
-            if not line.startswith("data: ") or line == "data: [DONE]":
-                continue
-            chunk = json.loads(line[6:])
-            usage = chunk.get("usage") or usage
-            if not chunk.get("choices"):
-                continue
-            delta = chunk["choices"][0].get("delta", {})
-            if delta.get("reasoning_content"):
-                view.thinking(delta["reasoning_content"])
-                reasoning += delta["reasoning_content"]
-                if is_looping(reasoning):
-                    view.thinking_end()
-                    if getattr(view, "meter", None) is not None:
-                        view.meter.add(0, len(reasoning) // 4, time.time() - t0)  # estimate: stream was cut
-                    raise ReasoningLoop(reasoning[-60:])
-            if delta.get("content"):
-                content += delta["content"]
-    view.thinking_end()
-    dt = time.time() - t0
-    meter = getattr(view, "meter", None)
-    if meter is not None:
-        meter.add(usage["prompt_tokens"] if usage else 0, usage["completion_tokens"] if usage else 0, dt)
-    stats = f"{dt:.1f}s · {usage['prompt_tokens']} in / {usage['completion_tokens']} out tokens" if usage else f"{dt:.1f}s"
-    return json.loads(content), stats
 
 
 def run_job(job: Job, span: int, view: View, dry_run: bool) -> str:
