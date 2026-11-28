@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import List, NamedTuple
 
 from .exec_edit import URL, ReasoningLoop, View, ask_json
-from . import metrics, paths
+from . import memory, metrics, paths
 
 MAX_FILES = 5          # distinct source files (locale/i18n files not counted)
 MAX_EDITS = 12         # exec_edit calls the model expects to need
@@ -180,6 +180,7 @@ def install_preset(name: str, repo: Path) -> Path:
     if not re.fullmatch(r"[\w-]+", name) or not preset_path(name).is_file():
         raise ValueError(f"unknown triage preset '{name}'")
     dest = paths.write_dir(repo) / "triage.toml"
+    memory._ensure_excluded(Path(repo))
     shutil.copyfile(preset_path(name), dest)
     return dest
 
