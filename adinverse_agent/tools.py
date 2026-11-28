@@ -19,6 +19,7 @@ from . import paths
 from .task import apply_edit_lenient
 
 DENY = ["*.pem", "*.key", "id_rsa*", "id_ed25519*", "credentials*"]
+GENERATED_DIRS = {"node_modules", "vendor", "build", "dist", ".next", "target", "__pycache__"}  # never written
 DENY_FILES = tuple(f"{d}/deny" for d in paths.REPO_DIRS)  # both stay protected: .adin/ must not shadow the old file
 LINE_CAP = 400
 SYMBOLS_CAP = 6000
@@ -270,9 +271,20 @@ class Workspace:
     def _is_protected(self, rel: str) -> bool:
         return any(rel == p or rel.startswith(p + "/") for p in self.protected)
 
+    @staticmethod
+    def _generated(rel: str) -> Optional[str]:
+        """The generated/vendored directory `rel` lies under (any depth, any case), or None."""
+        for part in rel.split("/")[:-1]:
+            if part.lower() in GENERATED_DIRS:
+                return part
+        return None
+
     def _writable(self, rel: str) -> Tuple[Path, str]:
         path = self.resolve(rel)
         key = self._rel(path)
+        gen = self._generated(os.path.normpath(rel)) or self._generated(key)
+        if gen:
+            raise Denied(f"denied: {rel} is under {gen}/ (generated or vendored code); edit the source instead")
         if self._is_protected(key) or self._is_protected(os.path.normpath(rel)):
             raise EditRejected(f"protected: {key} is read by the check (or --protect); change the code, not it")
         return path, key

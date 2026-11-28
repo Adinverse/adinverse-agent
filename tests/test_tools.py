@@ -111,6 +111,30 @@ class DenyTest(RepoCase):
         self.assertNotIn(".git", listing)
 
 
+class GeneratedDirTest(RepoCase):
+    """Spec Guards: no writes under node_modules/, vendor/, build/, dist/, .next/, target/, __pycache__/."""
+
+    def test_edit_and_create_denied_at_any_depth_any_case(self):
+        for d in ("node_modules", "vendor", "build", "dist", ".next", "target", "__pycache__", "Node_Modules",
+                  "pkg/web/DIST"):
+            self.write(f"{d}/x.js", "a = 1\n")
+            ws = self.ws()
+            with self.assertRaises(Denied, msg=d):
+                ws.edit(f"{d}/x.js", "a = 1", "a = 2")
+            with self.assertRaises(Denied, msg=d):
+                ws.create(f"{d}/new.js", "b\n")
+            self.assertEqual((self.repo / d / "x.js").read_text(), "a = 1\n")
+            self.assertFalse((self.repo / d / "new.js").exists())
+            self.assertEqual(ws.touched(), [])
+
+    def test_names_that_only_look_alike_are_writable(self):
+        ws = self.ws()
+        ws.create("src/build.py", "x\n")
+        ws.create("src/builders/a.py", "x\n")
+        ws.create("targets/a.py", "x\n")
+        self.assertEqual(sorted(ws.touched()), ["src/build.py", "src/builders/a.py", "targets/a.py"])
+
+
 class ProtectTest(RepoCase):
     def test_protected_is_read_only(self):
         self.write("src/a.test.ts", "expect(1).toBe(1)\n")
