@@ -15,6 +15,8 @@ the whole edit loop. Use it for work a command can verify.
    Example: `--brief "src/cart/total.ts:10-42 — total(items): number, sums price*qty · money is integer cents,
    format with fmtMoney (src/lib/money.ts:5) · tests: vitest, fixtures in src/cart/__fixtures__ · don't touch tax.ts"`
    (or `--brief @file`). The report says how much of the budget was used; over budget the tail is cut.
+   Thin brief on a multi-file task (you did not look first)? Add `--plan`: the local model first looks and
+   plans (read-only, thinking on, `--plan-steps 8`), then executes. Skip it when the brief already says what to do.
 3. Delegate what a check can verify and that is mechanical or local: small fixes with a known test, a test for
    given behaviour, renames, i18n keys, repeated edits across files.
    Never delegate: design, unclear root causes, cross-service work, anything security, PHI or money sensitive.
@@ -38,7 +40,7 @@ the whole edit loop. Use it for work a command can verify.
 ```
 adin run "<goal>" --check "<cmd>" --brief "<facts>" [--file PATH ...] [--protect PATH ...] [--repo DIR]
          [--kind {fix,add-test,rename,i18n,repeated-edit,other}] [--label L]
-         [--steps 30] [--timeout 20m] [--wait 30m] [--keep] [--json] [--resume ID --answer TEXT]
+         [--plan [--plan-steps 8]] [--steps 30] [--timeout 20m] [--wait 30m] [--keep] [--json] [--resume ID --answer TEXT]
 adin capabilities [--json]      what you can delegate, track record, live status
 adin triage TICKET.md --repo DIR  ticket verdict: local (delegate with adin run) or claude
 adin init [--learn] [--preset NAME]   once per repo: notes, check commands; `adin init --global` for the machine

@@ -40,7 +40,8 @@ def save_run(run_id: str, cfg: RunConfig, res: RunResult) -> Path:
     d = _dir(run_id)
     d.mkdir(parents=True, exist_ok=True)
     meta = {"run_id": run_id, "config": asdict(cfg), "outcome": res.outcome, "exit_code": res.exit_code,
-            "steps": res.steps, "checks": res.checks, "seconds": res.seconds, "files": [list(f) for f in res.files],
+            "steps": res.steps, "plan_steps": res.plan_steps, "checks": res.checks, "seconds": res.seconds,
+            "files": [list(f) for f in res.files],
             "check_summary": res.check_summary, "model_summary": res.model_summary, "question": res.question,
             "test_edits": res.test_edits, "unrestored": res.unrestored, "log": res.log}
     (d / "run.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -95,8 +96,8 @@ def unrestored_text(paths, why=None) -> str:
 def render_text(run_id: str, res: RunResult) -> str:
     """Fixed-shape report, at most 40 lines, no colour. Warnings, brief, diff and run lines are never trimmed."""
     tokens = sum(res.usage[:2])
-    head = [f"⏺ {CMD}: {HEADLINES.get(res.outcome, res.outcome.upper() + ' after')} {res.steps} steps "
-            f"({res.checks} checks, {_dur(res.seconds)}, {f'{round(tokens / 1000)}k' if tokens >= 1000 else tokens} local tokens)"]
+    head = [f"⏺ {CMD}: {HEADLINES.get(res.outcome, res.outcome.upper() + ' after')} {res.steps} steps"
+            f"{f' + {res.plan_steps} plan' if res.plan_steps else ''} ({res.checks} checks, {_dur(res.seconds)}, {f'{round(tokens / 1000)}k' if tokens >= 1000 else tokens} local tokens)"]
     if res.files:
         shown = ", ".join(_file(f) for f in res.files[:8])
         head.append(f"files: {shown}" + (f" (+{len(res.files) - 8} more)" if len(res.files) > 8 else ""))
@@ -147,7 +148,7 @@ def render_text(run_id: str, res: RunResult) -> str:
 def render_json(run_id: str, res: RunResult) -> str:
     return json.dumps({
         "run_id": run_id, "outcome": res.outcome, "exit_code": res.exit_code, "steps": res.steps,
-        "checks": res.checks, "seconds": res.seconds, "local_tokens": sum(res.usage[:2]),
+        "plan_steps": res.plan_steps, "checks": res.checks, "seconds": res.seconds, "local_tokens": sum(res.usage[:2]),
         "files": [{"path": p, "added": a, "removed": r, "created": c} for p, a, r, c in res.files],
         "check": (res.check_summary or "").splitlines()[0] if res.check_summary else "",
         "check_detail": res.check_summary, "summary": res.model_summary, "question": res.question,

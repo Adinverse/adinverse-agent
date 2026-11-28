@@ -14,6 +14,17 @@ ACTION_SCHEMA = {
     "required": ["note", "action", "args"],
 }
 
+PLAN_ACTIONS = ("list", "grep", "read", "symbols", "plan")
+PLAN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "note": {"type": "string", "maxLength": 200},
+        "action": {"type": "string", "enum": list(PLAN_ACTIONS)},
+        "args": {"type": "object"},
+    },
+    "required": ["note", "action", "args"],
+}
+
 EXAMPLE_DIFF_CHARS = 1500
 
 
@@ -48,6 +59,34 @@ once; add surrounding lines to make it unique. Keep edits small.
 - Read-only (the check reads them; change the code, not these): {ro}.
 - Secrets are denied for read and write: .git/, .env* (except .env.example), *.pem, *.key, id_rsa*, \
 id_ed25519*, credentials*, and the globs in .adin/deny. Do not try to work around a denied path."""
+
+
+def plan_system_prompt(check: str, symbols: bool, steps: int) -> str:
+    sym = ('- symbols {"query": "Name or question"}: locate a symbol and its call paths (CodeGraph index).\n'
+           if symbols else "")
+    return f"""You are planning a coding task inside a git repository; a second stage will carry the plan out. \
+You may only look, not change anything. Take one action per reply. Reply with one JSON object: \
+{{"note": "<one-line reason, max 200 chars>", "action": "<name>", "args": {{...}}}}.
+
+Actions:
+- list {{"path": ".", "depth": 2}}: files under a directory.
+- grep {{"pattern": "<extended regex>", "path": ".", "glob": "*.py"}}: matching lines with line numbers.
+- read {{"path": "src/a.py", "start": 1, "end": 120}}: numbered lines (at most 200 per read).
+{sym}- plan {{"plan": "<the plan>", "files": ["path", ...]}}: finish planning.
+
+The plan (at most 2000 characters) says: which files to create or change, the steps in order, the cases or \
+changes to make, and the pitfalls you found (exact names, imports, helpers to reuse). `files` lists up to 3 \
+files the second stage should have open from the start (paths as you read them).
+
+Rules:
+- You have at most {steps} steps; send plan by then. Do not read the same lines twice.
+- Think briefly. Do not work out expected values or outputs by hand: the second stage writes the code, runs \
+the check `{check}`, and reads the real values from its output.
+- Secrets are denied: .git/, .env* (except .env.example), *.pem, *.key, credentials*, and .adin/deny globs."""
+
+
+def plan_block(plan: str) -> str:
+    return f"# Plan (from your planning stage; follow it, but trust the check over the plan)\n{plan}"
 
 
 def goal_block(goal: str, resume_log: Optional[List[str]], answer: Optional[str]) -> str:

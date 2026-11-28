@@ -9,7 +9,7 @@ from typing import Iterator
 from . import paths
 
 EVENT_TYPES = ("run_start", "queued", "server_starting", "baseline", "thinking", "stream", "action",
-               "result", "edit", "check", "rollback", "ask", "run_end")
+               "result", "edit", "check", "rollback", "ask", "stage", "run_end")
 
 
 def _path(run_id: str):
