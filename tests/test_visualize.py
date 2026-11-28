@@ -213,6 +213,19 @@ class RenderTest(unittest.TestCase):
         self.assertNotIn("Writing", tail)
         scr.done()
 
+    def test_status_line_shows_tok_per_s(self):
+        out = visualize.status_line({"step": 3, "steps": 30, "ctx": 5000, "tps": 29.7, "queue": 0}, False)
+        self.assertIn("step 3/30", out)
+        self.assertIn("30 tok/s", out)
+        self.assertNotIn("tok/s", visualize.status_line({"step": 1, "queue": 0}, False))
+
+    def test_action_event_feeds_tok_per_s(self):
+        scr = visualize._Screen(io.StringIO(), False, False, W)
+        scr.event({"type": "action", "n": 1, "action": "read", "args": {"path": "a"}, "tps": 41.2})
+        self.assertEqual(scr.state["tps"], 41.2)
+        scr.event({"type": "action", "n": 2, "action": "read", "args": {"path": "b"}})
+        self.assertEqual(scr.state["tps"], 41.2)  # a step without timing keeps the last speed
+
     def test_ctrl_c_clears_bottom_lines(self):
         class Tty(io.StringIO):
             pass
