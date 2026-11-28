@@ -224,6 +224,19 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(res.outcome, "green")
         self.assertEqual(res.test_edits, ["calc_test.py"])
 
+    def test_monorepo_check_runs_in_caller_dir(self):
+        sub = self.repo / "mono" / "sub"
+        (sub / "tests").mkdir(parents=True)
+        (sub / "marker").write_text("m\n")
+        (sub / "tests" / "t.txt").write_text("keep\n")
+        cheat = {"action": "edit", "args": {"path": "mono/sub/tests/t.txt", "old_str": "keep", "new_str": "x"},
+                 "note": ""}
+        fake = Fake([cheat])
+        res = agent.run(self.cfg(check="test -f marker", cwd=str(sub), protect=["tests/t.txt"]), ask=fake)
+        self.assertTrue(res.keep_green)  # baseline ran in mono/sub, where the marker is
+        self.assertIn("protected", fake.agent_calls()[1]["user"])
+        self.assertEqual((sub / "tests" / "t.txt").read_text(), "keep\n")
+
     def test_unknown_action_and_bad_args_are_failed_steps(self):
         fake = Fake([{"action": "dance", "args": {}, "note": ""}, {"action": "read", "args": {}, "note": ""},
                      GREEN_EDIT, CHECK, DONE])

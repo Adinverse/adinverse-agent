@@ -131,6 +131,15 @@ class ProtectTest(RepoCase):
                          {"src/a.test.ts"})
         self.assertEqual(tools.protected_from_check("go test ./...", self.repo), set())
 
+    def test_protected_from_check_relative_to_cwd(self):
+        self.write("sub/tests/test_x.py", "x\n")
+        self.write("sub/test_y.py", "y\n")
+        got = tools.protected_from_check("pytest tests/test_x.py && python3 test_y.py", self.repo,
+                                         cwd=self.repo / "sub")
+        self.assertEqual(got, {"sub/tests/test_x.py", "sub/test_y.py"})
+        got = tools.protected_from_check("python3 -m unittest tests.test_x", self.repo, cwd=self.repo / "sub")
+        self.assertEqual(got, {"sub/tests/test_x.py"})
+
     def test_is_test_path(self):
         for rel in ["src/a.test.ts", "tests/test_x.py", "src/b.spec.js", "src/__tests__/c.ts"]:
             self.assertTrue(tools.is_test_path(rel), rel)

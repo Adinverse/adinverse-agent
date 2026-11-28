@@ -63,15 +63,19 @@ def is_test_path(rel: str) -> bool:
 _CWD_FLAGS = {"cd", "pushd", "-C", "--prefix", "--cwd", "--dir", "--rootdir", "--root", "--workdir"}
 
 
-def protected_from_check(check: str, repo: Path) -> set:
+def protected_from_check(check: str, repo: Path, cwd=None) -> set:
     """Repo paths the check command reads, from its shell tokens (and `--opt=value` values): existing files,
     directories (Workspace protects everything under them), glob matches (`**` included) and absolute paths inside
-    the repo (relativised). The repo root itself and working-directory arguments are never returned."""
+    the repo (relativised). Relative tokens resolve against `cwd` (where the check runs; default the repo root);
+    results are repo-relative. The repo root itself and working-directory arguments are never returned."""
     try:
         tokens = shlex.split(check)
     except ValueError:
         tokens = check.split()
     root = os.path.realpath(repo)
+    base = os.path.realpath(cwd) if cwd else root
+    if not (base == root or base.startswith(root + os.sep)):
+        base = root
     out = set()
 
     def add(path: str) -> None:
@@ -97,10 +101,10 @@ def protected_from_check(check: str, repo: Path) -> set:
                 continue
             node = cand.split("::", 1)[0].split("[", 1)[0]  # pytest node ids: tests/test_x.py::test_a[1]
             if node and node != cand:
-                add(os.path.join(root, node) if not os.path.isabs(node) else node)
-            _add_module(root, cand, add)
-            _add_go_tests(root, cand, add)
-            full = cand if os.path.isabs(cand) else os.path.join(root, cand)
+                add(os.path.join(base, node) if not os.path.isabs(node) else node)
+            _add_module(base, cand, add)
+            _add_go_tests(root, base, cand, add)
+            full = cand if os.path.isabs(cand) else os.path.join(base, cand)
             if any(c in cand for c in "*?["):
                 rel = os.path.relpath(os.path.normpath(full), root)
                 if not rel.startswith(".."):
@@ -114,7 +118,7 @@ def protected_from_check(check: str, repo: Path) -> set:
 _MODULE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\Z")
 
 
-def _add_module(root: str, cand: str, add) -> None:
+def _add_module(base: str, cand: str, add) -> None:
     """`python -m unittest tests.test_x.TestA` / `pytest tests.test_x`: the longest dotted prefix that is a test
     .py file in the repo (only test files: `python -m mypkg.cli` must not freeze the code)."""
     if not _MODULE.match(cand):
@@ -122,16 +126,16 @@ def _add_module(root: str, cand: str, add) -> None:
     parts = cand.split(".")
     for k in range(len(parts), 0, -1):
         rel = "/".join(parts[:k]) + ".py"
-        if is_test_path(rel) and os.path.isfile(os.path.join(root, rel)):
-            add(os.path.join(root, rel))
+        if is_test_path(rel) and os.path.isfile(os.path.join(base, rel)):
+            add(os.path.join(base, rel))
             return
 
 
-def _add_go_tests(root: str, cand: str, add) -> None:
+def _add_go_tests(root: str, cwd: str, cand: str, add) -> None:
     """`go test ./pkg/...` protects every *_test.go under pkg; a directory token, the *_test.go files in it."""
     recursive = cand == "..." or cand.endswith("/...")
     base = (cand[:-3].rstrip("/") or ".") if recursive else cand
-    full = os.path.realpath(base if os.path.isabs(base) else os.path.join(root, base))
+    full = os.path.realpath(base if os.path.isabs(base) else os.path.join(cwd, base))
     if not (full == root or full.startswith(root + os.sep)) or not os.path.isdir(full):
         return
     for d, dirs, files in os.walk(full):
