@@ -113,6 +113,39 @@ class DataDirTest(unittest.TestCase):
         (old / "server.pid").write_text("99999999")
         self.assertEqual(paths.home(), self.base / "adinverse-agent")
 
+    def test_live_pid_in_gpu_queue_keeps_old_dir(self):
+        old = self.base / "local-executor"
+        old.mkdir()
+        (old / "gpu.queue").write_text(f"99999999\n{os.getpid()}\n")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(paths.home(), old)
+        self.assertIn("gpu.queue", err.getvalue())
+
+    def test_concurrent_migrations_end_in_one_dir(self):
+        old = self.base / "local-executor"
+        old.mkdir()
+        (old / "metrics.jsonl").write_text("x\n")
+        code = ("from adinverse_agent import paths; print(paths.home())")
+        env = clean_env(HOME=self.tmp.name, PYTHONPATH=str(ROOT))
+        procs = [subprocess.Popen([sys.executable, "-c", code], env=env, cwd=ROOT, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) for _ in range(8)]
+        outs = [p.communicate() for p in procs]
+        self.assertEqual({o[0].strip() for o in outs}, {str(self.base / "adinverse-agent")}, outs)
+        self.assertFalse(old.exists())
+        self.assertEqual((self.base / "adinverse-agent/metrics.jsonl").read_text(), "x\n")
+
+    def test_lost_rename_race_returns_new_never_old(self):
+        old = self.base / "local-executor"
+        old.mkdir()
+        real_rename = Path.rename
+
+        def racing(self_, target):  # another process wins between our check and our rename
+            real_rename(self_, target)
+            raise FileNotFoundError(2, "No such file or directory")
+        with mock.patch.object(Path, "rename", racing):
+            self.assertEqual(paths.data_dir(), self.base / "adinverse-agent")
+        self.assertFalse(old.exists())
+
     def test_metrics_path_follows_the_data_dir(self):
         from adinverse_agent import metrics
         self.assertEqual(metrics.metrics_path(), str(self.base / "adinverse-agent/metrics.jsonl"))
@@ -161,6 +194,57 @@ class RepoDirTest(unittest.TestCase):
         self.assertTrue(ws._denied("secrets/a.txt"))
         self.assertIn(".adin/deny", ws.protected)
         self.assertIn(".local-executor/deny", ws.protected)
+
+    def test_model_cannot_touch_per_repo_dirs(self):
+        ws = tools.Workspace(self.repo, set(), [])
+        for rel in (".adin/x", ".local-executor/x", ".adin/notes.md"):
+            with self.assertRaises(tools.Denied):
+                ws.resolve(rel)
+
+    def test_old_deny_globs_apply_when_adin_exists(self):
+        (self.repo / ".local-executor").mkdir()
+        (self.repo / ".local-executor/deny").write_text("secrets/*\n")
+        (self.repo / ".adin").mkdir()
+        (self.repo / ".adin/deny").write_text("private/*\n")
+        ws = tools.Workspace(self.repo, set(), [])
+        self.assertTrue(ws._denied("secrets/a.txt"))
+        self.assertTrue(ws._denied("private/a.txt"))
+
+    def test_write_dir_never_exposes_a_half_copied_dir(self):
+        old = self.repo / ".local-executor"
+        old.mkdir()
+        (old / "notes.md").write_text("n\n")
+        seen = []
+        real = paths.shutil.copytree
+
+        def spy(src, dst, **kw):
+            r = real(src, dst, **kw)
+            seen.append((self.repo / ".adin").exists())  # still absent while copying
+            return r
+        with mock.patch.object(paths.shutil, "copytree", spy):
+            paths.write_dir(self.repo)
+        self.assertEqual(seen, [False])
+        self.assertEqual((self.repo / ".adin/notes.md").read_text(), "n\n")
+        self.assertEqual([p.name for p in self.repo.iterdir() if p.name.startswith(".adin-copy")], [])
+
+    def test_write_dir_lost_race_is_success(self):
+        old = self.repo / ".local-executor"
+        old.mkdir()
+        (old / "notes.md").write_text("n\n")
+        real = os.rename
+
+        def lose(a, b):
+            os.mkdir(b)
+            (Path(b) / "winner").write_text("w")
+            return real(a, b)  # raises: target exists and is not empty
+        with mock.patch.object(paths.os, "rename", lose):
+            self.assertEqual(paths.write_dir(self.repo), self.repo / ".adin")
+        self.assertTrue((self.repo / ".adin/winner").exists())
+        self.assertEqual([p.name for p in self.repo.iterdir() if p.name.startswith(".adin-copy")], [])
+
+    def test_preset_adds_the_exclude_line(self):
+        triage.install_preset("example", self.repo)
+        self.assertEqual((self.repo / ".git/info/exclude").read_text().splitlines().count(".adin/"), 1)
 
     def test_old_triage_toml_is_read(self):
         old = self.repo / ".local-executor"

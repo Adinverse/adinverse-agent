@@ -8,6 +8,7 @@ import fcntl
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_DIR = ".adin"               # per-repo dir: notes, examples, triage.toml, deny, init.json
@@ -38,6 +39,18 @@ def env_raw(name: str):
 
 def _held(old: Path) -> str:
     """Why the old data dir may not be moved ('' = free): a live server/watchdog pid or a held gpu.lock."""
+    try:
+        for tok in (old / "gpu.queue").read_text().split():
+            if tok.isdigit():
+                try:
+                    os.kill(int(tok), 0)
+                    return f"gpu.queue has live pid {tok}"
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    return f"gpu.queue has live pid {tok}"
+    except OSError:
+        pass
     for pidfile in ("server.pid", "watchdog.pid"):
         try:
             pid = int((old / pidfile).read_text())
@@ -69,13 +82,25 @@ def data_dir() -> Path:
     new, old = base / DATA_NAME, base / LEGACY_DATA_NAME
     if new.exists() or not old.is_dir():
         return new
-    why = _held(old)
-    if not why:
-        try:
-            old.rename(new)
+    base.mkdir(parents=True, exist_ok=True)
+    fd = os.open(base / ".adinverse-agent.migrate.lock", os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)  # one migrator at a time; re-check once we hold it
+        if new.exists() or not old.is_dir():
             return new
-        except OSError as e2:
-            why = str(e2)
+        why = _held(old)
+        if not why:
+            try:
+                old.rename(new)
+                return new
+            except OSError as e2:
+                if new.is_dir():
+                    return new
+                if not old.is_dir():
+                    return new  # gone and not ours: whoever moved it made `new`
+                why = f"rename failed: {e2}"
+    finally:
+        os.close(fd)
     if str(old) not in _kept_old:
         _kept_old.add(str(old))
         print(f"adin: {old} is in use ({why}); using it for this process instead of {new}", file=sys.stderr)
@@ -102,6 +127,15 @@ def write_dir(repo) -> Path:
     repo = Path(repo)
     new, old = repo / REPO_DIR, repo / LEGACY_REPO_DIR
     if not new.exists() and old.is_dir():
-        shutil.copytree(old, new)
+        tmp = Path(tempfile.mkdtemp(prefix=".adin-copy-", dir=repo))
+        try:
+            shutil.copytree(old, tmp, dirs_exist_ok=True)
+            os.rename(tmp, new)  # atomic: readers see no .adin/ or a complete one
+        except OSError:
+            shutil.rmtree(tmp, ignore_errors=True)  # FileExistsError/ENOTEMPTY: another writer won
+            if not new.is_dir():
+                raise
+        else:
+            return new
     new.mkdir(parents=True, exist_ok=True)
     return new

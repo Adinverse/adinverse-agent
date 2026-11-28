@@ -220,12 +220,13 @@ class Workspace:
                 if cand not in (".", "") and not cand.startswith(".."):
                     self.protected.add(cand)
         self.deny = list(deny_extra)
-        deny_file = paths.repo_dir(self.root) / "deny"
-        if deny_file.is_file():
-            for ln in deny_file.read_text(errors="replace").splitlines():
-                ln = ln.strip()
-                if ln and not ln.startswith("#"):
-                    self.deny.append(ln)
+        for d in paths.REPO_DIRS:  # union: an .adin/ never switches the old deny globs off
+            deny_file = self.root / d / "deny"
+            if deny_file.is_file():
+                for ln in deny_file.read_text(errors="replace").splitlines():
+                    ln = ln.strip()
+                    if ln and not ln.startswith("#"):
+                        self.deny.append(ln)
         self._snaps: Dict[str, Snap] = {}
         self._dirs: List[str] = []  # directories the model created, in creation order
 
@@ -235,8 +236,8 @@ class Workspace:
         if rel in ("", "."):
             return False
         parts = rel.split("/")
-        if ".git" in (p.lower() for p in parts):
-            return True
+        if ".git" in (p.lower() for p in parts) or any(p in paths.REPO_DIRS for p in parts):
+            return True  # the agent's own per-repo dirs (notes, deny, ...) are never the model's to read or write
         for part in parts:
             low = part.lower()
             if low.startswith(".env") and low != ".env.example":

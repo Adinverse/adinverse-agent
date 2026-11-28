@@ -202,7 +202,7 @@ def _is_user_prompt(d):
 def delegation_cost(session, run_id: str, local_rows=None) -> dict:
     """Claude turns around one `adin run`: from the user prompt before the call to the next user prompt.
 
-    turns_before_call counts API responses from that prompt up to and including the one that called le run;
+    turns_before_call counts API responses from that prompt up to and including the one that called adin run;
     turns_after_report those after the report (the line `run: <id>`) until the next prompt. None when the run
     is not in the session. local_rows: metrics rows (default: metrics file), summed by run_id.
     """
