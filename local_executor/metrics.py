@@ -12,6 +12,7 @@ disables recording.
 import argparse
 import json
 import os
+import statistics
 import sys
 import threading
 from collections import OrderedDict
@@ -121,6 +122,43 @@ def format_table(summary, by):
         lines.append(f"{' | '.join(str(k) for k in s['key'])} | {s['runs']} | {s['tokens']} "
                      f"({s['prompt_tokens']}/{s['completion_tokens']}) | {s['seconds']} | {s['success']:.0%} | "
                      f"{s['avg_rounds']:.1f} | {oc}")
+    return "\n".join(lines)
+
+
+def stats_rows(rows, sessions_root=None):
+    """Per label (or repo): runs, green rate, retries, median Claude turns per green run.
+
+    Turns = turns_before_call + turns_after_report of the session that holds the row's run_id; None (shown
+    "n/a") when there is no run_id or no session. Rows from before v2 (no run_id/retries) still summarise.
+    """
+    from . import claude_tokens  # claude_tokens imports this module
+    wanted = [r["run_id"] for r in rows if r.get("outcome") == "green" and r.get("run_id")]
+    sessions = claude_tokens.find_sessions_for_runs(wanted, sessions_root) if wanted and sessions_root else {}
+    groups = OrderedDict()
+    for r in sorted(rows, key=lambda r: r.get("label") or r.get("repo") or "-"):
+        groups.setdefault(r.get("label") or r.get("repo") or "-", []).append(r)
+    out = []
+    for key, rs in groups.items():
+        green = [r for r in rs if r.get("outcome") == "green"]
+        turns = []
+        for r in green:
+            rid = r.get("run_id")
+            sess = sessions.get(rid)
+            if sess:
+                c = claude_tokens.delegation_cost(sess, rid, local_rows=[])
+                if c["turns_before_call"] is not None:
+                    turns.append(c["turns_before_call"] + c["turns_after_report"])
+        out.append({"key": key, "runs": len(rs), "green": len(green), "green_rate": len(green) / len(rs),
+                    "retries": sum(r.get("retries") or 0 for r in rs),
+                    "median_turns": statistics.median(turns) if turns else None})
+    return out
+
+
+def format_stats(stats):
+    lines = ["label/repo | runs | green rate | retries | median Claude turns per green run"]
+    for s in stats:
+        t = "n/a" if s["median_turns"] is None else f"{s['median_turns']:g}"
+        lines.append(f"{s['key']} | {s['runs']} | {s['green_rate']:.0%} | {s['retries']} | {t}")
     return "\n".join(lines)
 
 

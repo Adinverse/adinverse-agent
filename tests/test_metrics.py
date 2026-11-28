@@ -151,5 +151,53 @@ class ClaudeTokensTest(unittest.TestCase):
         self.assertEqual(len(got), 1)
 
 
+class StatsRowsTest(unittest.TestCase):
+    def test_old_rows_without_new_fields_summarise(self):
+        rows = [{"ts": "2026-11-12T10:00:00+07:00", "tool": "task", "mode": "x", "label": "A", "prompt_tokens": 1,
+                 "completion_tokens": 1, "seconds": 1.0, "calls": 1, "rounds": 1, "outcome": "green"},
+                {"ts": "2026-11-12T10:01:00+07:00", "tool": "task", "mode": "x", "label": "A", "prompt_tokens": 1,
+                 "completion_tokens": 1, "seconds": 1.0, "calls": 1, "rounds": 1, "outcome": "failed"}]
+        with tempfile.TemporaryDirectory() as d:
+            out = metrics.stats_rows(rows, d)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["key"], "A")
+        self.assertEqual(out[0]["runs"], 2)
+        self.assertEqual(out[0]["green_rate"], 0.5)
+        self.assertIsNone(out[0]["median_turns"])
+        self.assertIn("n/a", metrics.format_stats(out))
+
+    def test_median_turns_per_green_run(self):
+        try:
+            from test_claude_tokens import session_lines, write, RUN
+        except ImportError:
+            from tests.test_claude_tokens import session_lines, write, RUN
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "s1", session_lines())
+            rows = [{"ts": "2026-11-28T10:00:00+07:00", "label": "A", "outcome": "green", "run_id": RUN,
+                     "prompt_tokens": 1, "completion_tokens": 1, "retries": 1}]
+            out = metrics.stats_rows(rows, d)
+        self.assertEqual(out[0]["median_turns"], 2)
+        self.assertEqual(out[0]["retries"], 1)
+        self.assertIn("2", metrics.format_stats(out))
+
+
+    def test_stats_scans_each_file_once(self):
+        try:
+            from test_claude_tokens import session_lines, write
+        except ImportError:
+            from tests.test_claude_tokens import session_lines, write
+        r1, r2 = "20261128-101500-ab12", "20261128-111500-cd34"
+        lines = session_lines(r1) + session_lines(r2)
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "s1", lines)
+            write(d, "s2", [{"type": "user", "timestamp": "2026-11-28T09:00:00Z", "message": {"content": "x"}}])
+            rows = [{"ts": "2026-11-28T10:00:00+07:00", "label": "A", "outcome": "green", "run_id": r}
+                    for r in (r1, r2)]
+            with mock.patch.object(claude_tokens, "_scan_file", wraps=claude_tokens._scan_file) as scan:
+                metrics.stats_rows(rows, d)
+            paths = [c.args[0] for c in scan.call_args_list]
+            self.assertEqual(len(paths), len(set(paths)))
+
+
 if __name__ == "__main__":
     unittest.main()
