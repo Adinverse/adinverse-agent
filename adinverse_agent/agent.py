@@ -26,7 +26,7 @@ from .task import failure_score, run_test
 from .tools import (CHANGED_OUTSIDE, Denied, EditRejected, RestoreIncomplete, Unavailable, Workspace, is_test_path,
                     protected_from_check)
 
-CTX_TOKENS = 49152
+CTX_TOKENS = paths.DEFAULT_CTX  # the default; a run uses paths.ctx_tokens() (ADIN_CTX)
 MAX_TOKENS = 4096
 DISTIL_MAX_TOKENS = 1024
 PLAN_MAX_TOKENS = 2048  # per planning step, reasoning included: a looping think is cut here, not at 4096
@@ -473,7 +473,7 @@ class _Run:
         cfg = self.cfg
         system = plan_system_prompt(cfg.check, (self.repo / ".codegraph").is_dir(), cfg.plan_steps)
         pctx = Context(self.ctx.goal, self.ctx.hints, self.ctx.repo_map, self.ctx.memory, brief=cfg.brief,
-                       budget=CTX_TOKENS - PLAN_MAX_TOKENS - estimate_tokens(system) - 256)
+                       budget=paths.ctx_tokens() - PLAN_MAX_TOKENS - estimate_tokens(system) - 256)
         self.events.emit("stage", stage="plan", steps=cfg.plan_steps)
         plan, files = None, []
         while self.plan_steps < cfg.plan_steps and self.now() < self.deadline:
@@ -603,13 +603,13 @@ def run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWr
         try:
             r = _Run(cfg, ask, now, events)
             r.system = system_prompt(cfg.check, sorted(r.ws.protected), (r.repo / ".codegraph").is_dir(), False)
-            events.emit("run_start", goal=cfg.goal, check=cfg.check, repo=str(r.repo), hints=cfg.hints,
+            events.emit("run_start", ctx=paths.ctx_tokens(), goal=cfg.goal, check=cfg.check, repo=str(r.repo), hints=cfg.hints,
                         kind=cfg.kind, caller=_caller(), run_id=r.run_id, label=cfg.label, pid=os.getpid(),
                         steps=cfg.steps)
             r.baseline()
             r.system = system_prompt(cfg.check, sorted(r.ws.protected), (r.repo / ".codegraph").is_dir(),
                                      r.keep_green)
-            r.ctx.budget = CTX_TOKENS - MAX_TOKENS - estimate_tokens(r.system) - 256
+            r.ctx.budget = paths.ctx_tokens() - MAX_TOKENS - estimate_tokens(r.system) - 256
             if cfg.plan:
                 try:
                     r.plan_stage()

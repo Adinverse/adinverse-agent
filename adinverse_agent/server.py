@@ -1,7 +1,7 @@
 """llama-server lifecycle (autostart, 10-min idle stop) and the GPU lock that serialises runs.
 
 CLI: python3 -m adinverse_agent.server [start|stop|status|--watchdog]
-Env: ADIN_URL, ADIN_PROFILE (qwen27b | gpt-oss), ADIN_LLAMA_SERVER, ADIN_MODEL, ADIN_SLOTS, ADIN_SERVER_ARGS,
+Env: ADIN_URL, ADIN_PROFILE (qwen27b | mtp | gpt-oss), ADIN_LLAMA_SERVER, ADIN_MODEL, ADIN_SLOTS, ADIN_CTX, ADIN_SERVER_ARGS,
 ADIN_AUTOSTART=0 (no autostart), ADIN_HOME. The LE_* and LOCAL_EXECUTOR_* names still work (see paths.env).
 """
 import contextlib
@@ -33,16 +33,21 @@ def _port() -> int:
 
 
 def build_cmd(profile: str = "", model: str = "", llama: str = "", port: int = 8090, extra: str = "") -> list[str]:
-    """llama-server argv. Default qwen27b: one 48k slot, q4 KV cache (fits 16 GB). gpt-oss kept as the alternative."""
+    """llama-server argv. Default qwen27b: one 48k slot, q4 KV cache (fits 16 GB). mtp: the same model with its
+    multi-token-prediction head, ~2x faster decode but only 24k fits. gpt-oss kept as the alternative."""
     profile = profile or paths.env("PROFILE", "qwen27b")
     home = Path.home()
     if profile == "gpt-oss":
         dflt_model, flags = home / "models/gpt-oss-20b/gpt-oss-20b-MXFP4.gguf", ["-c", "32768", "-np", "4"]
-    elif profile == "qwen27b":
+    elif profile in ("qwen27b", "mtp"):
         dflt_model = home / "models/qwen3.6-27b/Qwen3.6-27B-Q3_K_M.gguf"
-        flags = ["-c", "49152", "-np", "1", "-ctk", "q4_0", "-ctv", "q4_0"]
+        flags = ["-c", str(paths.ctx_tokens()), "-np", "1", "-ctk", "q4_0", "-ctv", "q4_0"]
+        if profile == "mtp":  # needs an MTP GGUF; draft 3 or a bigger -ub runs out of VRAM on 16 GB
+            dflt_model = home / "models/qwen3.6-27b-mtp/Qwen3.6-27B-Q3_K_M.gguf"
+            flags += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "-ctkd", "q4_0", "-ctvd", "q4_0",
+                      "-ub", "256"]
     else:
-        raise ServerDown(f"unknown profile {profile!r} (qwen27b | gpt-oss)")
+        raise ServerDown(f"unknown profile {profile!r} (qwen27b | mtp | gpt-oss)")
     if (slots := paths.env("SLOTS")):
         flags[flags.index("-np") + 1] = slots
     return [llama or paths.env("LLAMA_SERVER") or os.environ.get("LLAMA_SERVER")
