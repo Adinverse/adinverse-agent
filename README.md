@@ -21,6 +21,25 @@ Exit codes: 0 green, 1 red (files restored), 2 server down/no GPU room, 3 the mo
 - The server starts on demand and stops after 10 idle minutes (`LE_AUTOSTART=0` disables autostart).
 - Data lives in `~/.local/share/local-executor/` (override `LE_HOME`); per-repo notes in `<repo>/.local-executor/`.
 
+## Bench
+
+`adin bench [--repeat N] [--only NAME] [--json]` runs the agent loop (`agent.run`) on three fixture repos in
+`bench/agent/` (copied to a temp dir, git-inited, committed). A run passes when the agent ends green and an
+independent verify agrees (so the keep-green tasks cannot pass by doing nothing). It holds the GPU lock, autostarts
+the server, and writes no metrics rows. `adin bench --v1` is the older prompt-level bench.
+
+First live numbers (2026-11-29, Qwen3.6-27B, `adin bench --repeat 2`; the server started in 15.8 s with a warm
+file cache; another process already used ~1.6 GB of VRAM, peak 15545 of 16303 MiB, sampled every 5 s):
+
+| task | pass | steps | checks | local tokens | seconds |
+|------|------|-------|--------|--------------|---------|
+| go-cart (off-by-one in `Total`, file not hinted) | 2/2 | 5, 5 | 1, 1 | 5013, 5013 | 14.4, 13.6 |
+| ts-i18n (move a string to `locales/en.json`, `node --test`) | 2/2 | 7, 7 | 1, 1 | 6970, 6970 | 21.8, 21.4 |
+| py-rename (`calc_tax` to `compute_tax`, 3 files) | 2/2 | 11, 11 | 1, 1 | 11995, 11995 | 30.3, 27.9 |
+
+Identical token counts across repeats: decoding is deterministic at temperature 0. The VRAM peak leaves under
+1 GB of headroom, so the other 1.6 GB consumer matters.
+
 Tests: `python3 -m unittest discover -s tests`
 
 Design: `docs/superpowers/specs/2026-11-28-local-executor-design.md`

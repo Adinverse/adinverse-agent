@@ -88,7 +88,7 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--last", action="store_true", help="the most recent run instead of waiting for the next")
     g.add_argument("--run", metavar="ID", help="a specific run")
     vz.add_argument("--no-follow", action="store_true", help="print what is there and exit")
-    sub.add_parser("bench", help="benchmark (not yet implemented)")
+    sub.add_parser("bench", help="agent bench on 3 fixture repos (--v1: older prompt-level bench)")
     return p
 
 
@@ -362,6 +362,13 @@ def _on_sigterm(signum, frame):
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
+        if argv and argv[0] == "bench":
+            rest = argv[1:]
+            if "--v1" in rest:
+                from . import bench
+                return bench.main([x for x in rest if x != "--v1"]) or 0
+            from . import bench_agent
+            return bench_agent.main(rest)
         if argv and argv[0] in DELEGATES:
             return _delegate(argv[0], argv[1:])
         a = build_parser().parse_args(argv)

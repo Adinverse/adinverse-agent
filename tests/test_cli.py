@@ -308,11 +308,10 @@ class TestOther(CliCase):
         for name in ("run", "triage", "digest", "explore", "server", "stats", "install-instructions", "bench"):
             self.assertIn(name, r.stdout)
 
-    def test_stubs_exit_4(self):
-        for name in ("bench",):
-            r = self.adin(name)
-            self.assertEqual(r.returncode, 4)
-            self.assertIn("not yet implemented", r.stderr)
+    def test_bench_unknown_task_exits_4(self):
+        r = self.adin("bench", "--only", "nope")
+        self.assertEqual(r.returncode, 4)
+        self.assertIn("no task named", r.stderr)
 
     def test_install_instructions_writes_skill(self):
         cfg = Path(self.tmp.name) / "cfgdir"
