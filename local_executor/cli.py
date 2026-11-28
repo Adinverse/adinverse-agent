@@ -71,6 +71,11 @@ def build_parser() -> argparse.ArgumentParser:
     st = sub.add_parser("stats", help="runs, green rate, retries per label")
     st.add_argument("--since", type=_duration, help="e.g. 7d")
     st.add_argument("--label")
+    i = sub.add_parser("init", help="set up this repo (notes, presets) or the machine (--global)")
+    i.add_argument("--learn", action="store_true", help="ask the model for conventions from the repo's docs")
+    i.add_argument("--preset", help="install a triage preset (e.g. example)")
+    i.add_argument("--global", dest="global_", action="store_true", help="check/provision the machine")
+    i.add_argument("--repo", default=".", help="git repo (default: cwd)")
     sub.add_parser("install-instructions", help="install the instructions for Claude (not yet implemented)")
     sub.add_parser("bench", help="benchmark (not yet implemented)")
     return p
@@ -234,6 +239,17 @@ def cmd_stats(a) -> int:
     return 0
 
 
+def cmd_init(a) -> int:
+    from . import init
+    if a.global_:
+        print(init.init_global())
+        return 0
+    repo = Path(a.repo).expanduser().resolve()
+    summary = init.init_repo(repo, learn_docs=a.learn, preset=a.preset)
+    print(summary)
+    return 4 if "not a git repo" in summary.splitlines()[0] else 0
+
+
 def _stub(name: str) -> int:
     print(f"{CMD} {name}: not yet implemented", file=sys.stderr)
     return 4
@@ -274,6 +290,8 @@ def main(argv=None) -> int:
             return server.main([a.action] if a.action else ["status"])
         if a.cmd == "stats":
             return cmd_stats(a)
+        if a.cmd == "init":
+            return cmd_init(a)
         return _stub(a.cmd)
     except KeyboardInterrupt:
         _say(f"{CMD}: interrupted")
