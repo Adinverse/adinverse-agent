@@ -165,6 +165,54 @@ class RenderTest(unittest.TestCase):
         scr.done()
         self.assertEqual([ln.strip() for ln in buf.getvalue().splitlines() if ln.strip()], ["hello world"])
 
+    def test_action_json_stream_is_hidden(self):
+        buf = io.StringIO()
+        scr = visualize._Screen(buf, False, False, W)
+        for chunk in ('{"', 'note": "read it", "action": "read', '", "args": {"path": "a.py"}}'):
+            scr.event({"type": "stream", "n": 1, "text": chunk})
+        scr.event({"type": "action", "n": 1, "action": "read", "args": {"path": "a.py"}, "note": "read it"})
+        scr.done()
+        out = buf.getvalue()
+        self.assertNotIn('"action"', out)
+        self.assertIn("Read(a.py)", out)
+        self.assertIn("read it", out)
+
+    def test_reasoning_then_json_prints_only_reasoning(self):
+        buf = io.StringIO()
+        scr = visualize._Screen(buf, False, False, W)
+        scr.event({"type": "stream", "text": "let me look "})
+        scr.event({"type": "stream", "text": 'first {"note": "x"}'})
+        scr.event({"type": "stream", "text": ', "action": "read"}'})
+        scr.done()
+        self.assertEqual([ln.strip() for ln in buf.getvalue().splitlines() if ln.strip()], ["let me look first"])
+
+    def test_json_hidden_only_until_next_event(self):
+        buf = io.StringIO()
+        scr = visualize._Screen(buf, False, False, W)
+        scr.event({"type": "stream", "text": '{"note": "a"}'})
+        scr.event({"type": "thinking", "n": 2})
+        scr.event({"type": "stream", "text": "plain words"})
+        scr.done()
+        self.assertIn("plain words", buf.getvalue())
+
+    def test_spinner_names_the_file_being_written(self):
+        class Tty(io.StringIO):
+            pass
+        buf = Tty()
+        scr = visualize._Screen(buf, False, True, W)
+        scr.event(START)
+        scr.event({"type": "thinking", "n": 1})
+        scr.event({"type": "stream", "n": 1, "text": '{"note": "x", "action": "create", '})
+        scr.event({"type": "stream", "n": 1, "text": '"args": {"path": "src/a.test.ts", "content": "abc'})
+        self.assertIn("Writing src/a.test.ts…", buf.getvalue())
+        self.assertNotIn('"content"', buf.getvalue())
+        scr.event({"type": "action", "n": 1, "action": "create", "args": {"path": "src/a.test.ts"}})
+        scr.event({"type": "thinking", "n": 2})
+        scr.event({"type": "stream", "n": 2, "text": '{"note": "y", "action": "read", "args": {"path": "b"}}'})
+        tail = buf.getvalue().rsplit("Create", 1)[-1]
+        self.assertNotIn("Writing", tail)
+        scr.done()
+
     def test_ctrl_c_clears_bottom_lines(self):
         class Tty(io.StringIO):
             pass

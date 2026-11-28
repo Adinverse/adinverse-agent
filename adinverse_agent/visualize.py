@@ -201,6 +201,9 @@ class _Screen:
         self.drawn = 0
         self.last_queue = 0.0
         self.col = None  # column of an open streamed line, else None
+        self.seg = ""  # stream text since the last non-stream event
+        self.hiding = False  # the segment turned into the action JSON: the action/result lines show it
+        self.writing = None  # (verb, path) while a hidden create/edit action is being written
 
     def _clear(self):
         if self.drawn:
@@ -212,8 +215,15 @@ class _Screen:
             return
         lines = []
         if self.thinking_since is not None:
-            lines.append(render_event({"type": "thinking"}, self.color, self.width,
-                                      elapsed=time.monotonic() - self.thinking_since))
+            elapsed = time.monotonic() - self.thinking_since
+            if self.writing:
+                p = style.Palette(self.color)
+                verb, path = self.writing
+                size = f"{len(self.seg) / 1000:.1f}k chars"
+                lines.append(_fit(f"{p.ORANGE}✻{p.X} {p.IT}{verb} {path}… ({int(elapsed)}s · {size}){p.X}",
+                                  self.width + len(p.ORANGE) + len(p.X) * 2 + len(p.IT)))
+            else:
+                lines.append(render_event({"type": "thinking"}, self.color, self.width, elapsed=elapsed))
         if self.t0 is not None:
             self.state["elapsed"] = time.time() - self.t0
             lines.append(status_line(self.state, self.color))
@@ -237,6 +247,7 @@ class _Screen:
             self._bottom()
             return
         self._end_stream()
+        self.seg, self.hiding, self.writing = "", False, None
         if t == "thinking":
             self.thinking_since = time.monotonic()
             self.state["step"] = ev.get("n", self.state.get("step"))
@@ -251,13 +262,38 @@ class _Screen:
         self._bottom()
 
     def _stream(self, ev: dict):
+        text = str(ev.get("text", ""))
+        if self.hiding:
+            self.seg += text
+            self._spot_writing()
+            return
+        start = len(self.seg)
+        self.seg += text
+        if self.seg.lstrip().startswith("{"):
+            self.hiding = True  # the segment is the action JSON: keep the spinner, print nothing
+            self._spot_writing()
+            return
+        j = self.seg.find('{"', max(0, start - 1))
+        if j != -1:
+            self.hiding = True  # reasoning, then the action JSON: print only up to it
+            text = self.seg[start:j]
+            if not text:
+                return
         self.thinking_since = None
         p = style.Palette(self.color)
         if self.col is None:
             self.out.write(f"{p.DIM}{p.IT}    ")
             self.col = 0
-        text, self.col = style.feed(str(ev.get("text", "")), self.col, max(10, self.width - 6))
+        text, self.col = style.feed(text, self.col, max(10, self.width - 6))
         self.out.write(text)
+
+    def _spot_writing(self):
+        """Name the file a hidden create/edit action is writing, for the spinner line."""
+        if self.writing is None:
+            m = re.search(r'"action"\s*:\s*"(create|edit)"', self.seg)
+            path = re.search(r'"path"\s*:\s*"([^"]+)"', self.seg)
+            if m and path:
+                self.writing = ("Writing" if m.group(1) == "create" else "Editing", path.group(1))
 
     def _end_stream(self):
         if self.col is not None:
