@@ -335,7 +335,7 @@ def main(argv=None):
             for out in ex.map(run_group, group_by_file(jobs)):
                 results.extend(out)
     except urllib.error.URLError as e:
-        print(f"model server unreachable at {URL}: {e} — start it with tools/local-executor/server.sh", file=sys.stderr)
+        print(f"model server unreachable at {URL}: {e} — start it with server.sh", file=sys.stderr)
         return 2
     if len(results) > 1:
         view.summary(results, a.dry_run)

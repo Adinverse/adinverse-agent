@@ -17,7 +17,7 @@ from .client import ServerDown
 from .events import EventWriter
 
 CMD = "adin"
-DELEGATES = {"triage": "local_executor.triage", "digest": "local_executor.digest", "explore": "local_executor.explore"}
+DELEGATES = {"triage": "adinverse_agent.triage", "digest": "adinverse_agent.digest", "explore": "adinverse_agent.explore"}
 DEFAULT_STEPS, DEFAULT_TIMEOUT_S, DEFAULT_WAIT_S = 30, 1200, 1800
 UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 METRIC_OUTCOME = {"green": "green", "red": "failed", "ask": "need_info", "server_down": "failed"}
@@ -227,7 +227,7 @@ def cmd_run(a) -> int:
         _say(f"{CMD}: kind={cfg.kind} (guessed; pass --kind to set)")
     wall_s = 0.0
     wait = a.wait if a.wait is not None else DEFAULT_WAIT_S
-    fake = bool(os.environ.get("LE_FAKE_SCRIPT"))
+    fake = bool(paths.env("FAKE_SCRIPT"))
     state = {"queue_s": 0.0, "started": False}
     t_lock = time.monotonic()
 
@@ -303,11 +303,11 @@ def cmd_stats(a) -> int:
         since = (datetime.now(metrics.WIB) - timedelta(seconds=a.since)).date().isoformat()
     path = metrics.metrics_path()
     if not path:
-        print("metrics disabled (LOCAL_EXECUTOR_METRICS=off)")
+        print("metrics disabled (ADIN_METRICS=off)")
         return 0
     rows = metrics.filter_rows(metrics.load(path), since, a.label)
     from . import claude_tokens
-    root = os.environ.get("LE_CLAUDE_PROJECTS") or claude_tokens.DEFAULT_PROJECTS_ROOT
+    root = paths.env("CLAUDE_PROJECTS", claude_tokens.DEFAULT_PROJECTS_ROOT)
     print(metrics.format_stats(metrics.stats_rows(rows, root)))
     return 0
 

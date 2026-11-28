@@ -10,14 +10,13 @@ from collections import Counter
 from datetime import date
 from pathlib import Path
 
-from . import client, memory, server, triage
+from . import client, memory, paths, server, triage
 
-REPO_DIR = memory.EXCLUDE_LINE.rstrip("/")  # ".local-executor": the ONE place init names the per-repo dir
 RUN_ID = "init"
 MAX_LEARN = 10
 DOC_CAP = 6000
 MAX_SCAN = 5000
-SKIP_DIRS = {"node_modules", ".git", "vendor", "dist", "build", "target", "__pycache__", ".venv", "venv", REPO_DIR}
+SKIP_DIRS = {"node_modules", ".git", "vendor", "dist", "build", "target", "__pycache__", ".venv", "venv", *paths.REPO_DIRS}
 LANGS = {".py": "python", ".js": "javascript", ".jsx": "javascript", ".ts": "typescript", ".tsx": "typescript",
          ".go": "go", ".rs": "rust", ".java": "java", ".kt": "kotlin", ".rb": "ruby", ".php": "php",
          ".c": "c", ".h": "c", ".cpp": "c++", ".cs": "c#", ".swift": "swift", ".sh": "shell"}
@@ -120,7 +119,7 @@ def detect(repo: Path) -> dict:
 
 
 def _state_path(repo: Path) -> Path:
-    return Path(repo) / REPO_DIR / "init.json"
+    return paths.repo_dir(repo) / "init.json"
 
 
 def _seeded(repo: Path) -> set:
@@ -150,8 +149,7 @@ def seed_notes(repo: Path, facts: dict) -> list[str]:
     added = _append(repo, [f"{k}: {v}" for k, v in todo.items()])
     memory._ensure_excluded(repo)
     if todo:
-        sp = _state_path(repo)
-        sp.parent.mkdir(parents=True, exist_ok=True)
+        sp = paths.write_dir(repo) / "init.json"
         sp.write_text(json.dumps({"seeded": sorted(done | set(todo))}))
     return added
 
@@ -201,9 +199,9 @@ def doctor() -> list[tuple[str, bool, str]]:
         out.append(("server config", False, str(e)))
     if llama:
         ok = Path(llama).is_file() and os.access(llama, os.X_OK)
-        out.append(("llama-server", ok, llama if ok else f"missing: {llama} (set LE_LLAMA_SERVER)"))
+        out.append(("llama-server", ok, llama if ok else f"missing: {llama} (set ADIN_LLAMA_SERVER)"))
         out.append(("model file", Path(model).is_file(),
-                    model if Path(model).is_file() else f"missing: {model} (set LE_MODEL)"))
+                    model if Path(model).is_file() else f"missing: {model} (set ADIN_MODEL)"))
     up = client.health()
     out.append(("server", up, f"up at {client.URL}" if up else f"not running at {client.URL} (starts on demand)"))
     smi = shutil.which("nvidia-smi")
@@ -243,7 +241,7 @@ def init_repo(repo: Path, learn_docs: bool = False, preset: str | None = None, l
     found = detect(repo)
     lines = [f"adin init: {repo}"]
     if preset:
-        if (repo / REPO_DIR / "triage.toml").exists():
+        if (paths.repo_dir(repo) / "triage.toml").exists():
             lines.append("preset: already present (kept)")
         else:
             try:
@@ -253,7 +251,7 @@ def init_repo(repo: Path, learn_docs: bool = False, preset: str | None = None, l
     added = seed_notes(repo, facts_from(found))
     if learn_docs:
         try:
-            server.ensure_up()  # honours LE_AUTOSTART
+            server.ensure_up()  # honours ADIN_AUTOSTART
             added += (learn_fn or learn)(repo)
         except (client.ServerDown, server.Busy):
             lines.append("learn skipped: server down")
@@ -280,7 +278,7 @@ def init_global() -> str:
     lines = ["adin init --global", *_doctor_lines(results)]
     checks = {n: ok for n, ok, _ in results}
     if not checks.get("server") and checks.get("llama-server") and checks.get("model file") \
-            and os.environ.get("LE_AUTOSTART") != "0":
+            and paths.env("AUTOSTART") != "0":
         try:
             server.ensure_up()
             lines.append("server started (stops itself after 10 min idle)")

@@ -1,4 +1,4 @@
-"""Per-repo memory: lessons in <repo>/.local-executor/notes.md and a bank of past examples under home()."""
+"""Per-repo memory: lessons in <repo>/.adin/notes.md and a bank of past examples under home()."""
 import hashlib
 import json
 import re
@@ -8,10 +8,10 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from .context import estimate_tokens
-from .paths import home
+from .paths import REPO_DIR, home, repo_dir, write_dir
 
 MAX_LESSONS = 3
-EXCLUDE_LINE = ".local-executor/"
+EXCLUDE_LINE = REPO_DIR + "/"
 _STALE = " (stale)"
 
 
@@ -40,7 +40,8 @@ def repo_key(repo: Path) -> str:
 
 
 def _notes_path(repo: Path) -> Path:
-    return Path(repo) / ".local-executor" / "notes.md"
+    """Notes to read: .adin/notes.md, or the old .local-executor/notes.md while .adin/ is absent."""
+    return repo_dir(repo) / "notes.md"
 
 
 def _read_lines(repo: Path) -> list[str]:
@@ -124,8 +125,7 @@ def append_lessons(repo: Path, lessons: list[str], run_id: str, today: str) -> N
     _ensure_excluded(repo)
     if not new:
         return
-    p = _notes_path(repo)
-    p.parent.mkdir(parents=True, exist_ok=True)
+    p = write_dir(repo) / "notes.md"  # first write copies an old .local-executor/ over
     old = p.read_text() if p.exists() else ""
     prefix = "\n" if old and not old.endswith("\n") else ""
     p.write_text(old + prefix + "\n".join(new) + "\n")

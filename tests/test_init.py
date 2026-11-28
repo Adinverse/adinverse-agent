@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from local_executor import client, init, memory
+from adinverse_agent import client, init, memory
 
 
 def _git(repo, *args):
@@ -24,11 +24,11 @@ class InitTest(unittest.TestCase):
         self.repo = root / "repo"
         self.repo.mkdir()
         _git(self.repo, "init", "-q")
-        os.environ["LE_HOME"] = str(root / "home")
-        self.addCleanup(os.environ.pop, "LE_HOME", None)
+        os.environ["ADIN_HOME"] = str(root / "home")
+        self.addCleanup(os.environ.pop, "ADIN_HOME", None)
 
     def notes(self):
-        return (self.repo / ".local-executor" / "notes.md").read_text()
+        return (self.repo / ".adin" / "notes.md").read_text()
 
     def test_detect_node_pnpm(self):
         (self.repo / "package.json").write_text(json.dumps(
@@ -58,13 +58,13 @@ class InitTest(unittest.TestCase):
     def test_seed_idempotent_and_respects_user_edits(self):
         facts = {"test": "pnpm test (package.json)", "lint": "pnpm lint (package.json)"}
         self.assertEqual(len(init.seed_notes(self.repo, facts)), 2)
-        p = self.repo / ".local-executor" / "notes.md"
+        p = self.repo / ".adin" / "notes.md"
         p.write_text(p.read_text().replace("test: pnpm test", "test: pnpm vitest run"))
         edited = p.read_text()
         self.assertEqual(init.seed_notes(self.repo, facts), [])
         self.assertEqual(p.read_text(), edited)
         ex = (self.repo / ".git" / "info" / "exclude").read_text().splitlines()
-        self.assertEqual(ex.count(".local-executor/"), 1)
+        self.assertEqual(ex.count(".adin/"), 1)
 
     def test_learn_uses_fake_model(self):
         (self.repo / "CLAUDE.md").write_text("rules")
@@ -92,7 +92,7 @@ class InitTest(unittest.TestCase):
         self.assertIn("learn skipped: server down", out)
 
     def test_preset_not_overwritten(self):
-        d = self.repo / ".local-executor"
+        d = self.repo / ".adin"
         d.mkdir()
         (d / "triage.toml").write_text("mine")
         out = init.init_repo(self.repo, preset="example")
@@ -103,32 +103,32 @@ class InitTest(unittest.TestCase):
         sub = self.repo / "a" / "b"
         sub.mkdir(parents=True)
         init.init_repo(sub)
-        self.assertTrue((self.repo / ".local-executor" / "notes.md").exists() or
-                        (self.repo / ".local-executor" / "init.json").exists())
-        self.assertFalse((sub / ".local-executor").exists())
+        self.assertTrue((self.repo / ".adin" / "notes.md").exists() or
+                        (self.repo / ".adin" / "init.json").exists())
+        self.assertFalse((sub / ".adin").exists())
 
     def test_deleted_and_rewritten_seed_not_readded(self):
         facts = {"test": "pnpm test (x)", "lint": "pnpm lint (x)"}
         init.seed_notes(self.repo, facts)
-        p = self.repo / ".local-executor" / "notes.md"
+        p = self.repo / ".adin" / "notes.md"
         p.write_text("- run lint via make\n")  # test deleted, lint rewritten
         self.assertEqual(init.seed_notes(self.repo, facts), [])
         self.assertEqual(p.read_text(), "- run lint via make\n")
 
     def test_cli_exit_4_and_repo_flag(self):
-        from local_executor import cli
+        from adinverse_agent import cli
         (self.repo / "go.mod").write_text("module x\n")
         plain = self.root / "plain"
         plain.mkdir()
         with mock.patch("sys.stdout"):
             self.assertEqual(cli.main(["init", "--repo", str(plain)]), 4)
             self.assertEqual(cli.main(["init", "--repo", str(self.repo)]), 0)
-        self.assertTrue((self.repo / ".local-executor").is_dir())
+        self.assertTrue((self.repo / ".adin").is_dir())
         self.assertEqual(list(plain.iterdir()), [])
 
     def test_preset_installed(self):
         init.init_repo(self.repo, preset="example")
-        self.assertTrue((self.repo / ".local-executor" / "triage.toml").is_file())
+        self.assertTrue((self.repo / ".adin" / "triage.toml").is_file())
 
     def test_not_git_repo(self):
         plain = self.root / "plain"
@@ -145,7 +145,7 @@ class InitTest(unittest.TestCase):
         self.assertIn("already initialised; 0 new notes", init.init_repo(self.repo))
 
     def test_doctor_reports_missing_model(self):
-        with mock.patch.dict(os.environ, {"LE_MODEL": "/nonexistent/m.gguf"}), \
+        with mock.patch.dict(os.environ, {"ADIN_MODEL": "/nonexistent/m.gguf"}), \
                 mock.patch.object(client, "health", return_value=False):
             checks = {n: (ok, d) for n, ok, d in init.doctor()}
         ok, detail = checks["model file"]
@@ -154,7 +154,7 @@ class InitTest(unittest.TestCase):
 
     def _global(self, install_mod):
         with mock.patch.object(init, "doctor", return_value=[("git", True, "x")]), \
-                mock.patch.dict(sys.modules, {"local_executor.install": install_mod}):
+                mock.patch.dict(sys.modules, {"adinverse_agent.install": install_mod}):
             return init.init_global()
 
     def test_global_without_install_module(self):
@@ -162,7 +162,7 @@ class InitTest(unittest.TestCase):
         self.assertIn("run after Task 11", out)
 
     def test_global_with_fake_install_module(self):
-        fake = types.ModuleType("local_executor.install")
+        fake = types.ModuleType("adinverse_agent.install")
         fake.install = lambda: ["/a/x", "/b/y"]
         self.assertIn("install: /a/x, /b/y", self._global(fake))
 
@@ -170,7 +170,7 @@ class InitTest(unittest.TestCase):
         res = [("llama-server", True, "x"), ("model file", True, "x"), ("server", False, "x")]
         with mock.patch.object(init, "doctor", return_value=res) as d, \
                 mock.patch.object(init.server, "ensure_up"), \
-                mock.patch.dict(sys.modules, {"local_executor.install": None}):
+                mock.patch.dict(sys.modules, {"adinverse_agent.install": None}):
             out = init.init_global()
         self.assertEqual(d.call_count, 1)
         self.assertIn("server started (stops itself after 10 min idle)", out)

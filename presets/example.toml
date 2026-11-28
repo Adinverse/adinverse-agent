@@ -1,5 +1,5 @@
 # Example triage guardrails (the v1 rules, moved verbatim).
-# Install: triage.py --repo PATH --preset example  ->  <repo>/.local-executor/triage.toml
+# Install: triage.py --repo PATH --preset example  ->  <repo>/.adin/triage.toml
 
 # Work that is not "apply a known edit" (unverified findings, races, data loss),
 # and scope that is high effort by definition, whatever the model rates it. Regexes, case-insensitive.

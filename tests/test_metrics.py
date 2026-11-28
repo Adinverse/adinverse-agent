@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from local_executor import claude_tokens
-from local_executor import metrics
+from adinverse_agent import claude_tokens
+from adinverse_agent import metrics
 
 
 class MeterTest(unittest.TestCase):
@@ -23,16 +23,16 @@ class MeterTest(unittest.TestCase):
 
 class PathTest(unittest.TestCase):
     def test_env_overrides_default(self):
-        with mock.patch.dict(os.environ, {"LOCAL_EXECUTOR_METRICS": "/x/m.jsonl"}):
+        with mock.patch.dict(os.environ, {"ADIN_METRICS": "/x/m.jsonl"}):
             self.assertEqual(metrics.metrics_path(), "/x/m.jsonl")
 
     def test_default_under_local_share(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             os.environ["HOME"] = "/home/u"
-            self.assertEqual(metrics.metrics_path(), "/home/u/.local/share/local-executor/metrics.jsonl")
+            self.assertEqual(metrics.metrics_path(), "/home/u/.local/share/adinverse-agent/metrics.jsonl")
 
     def test_off_disables(self):
-        with mock.patch.dict(os.environ, {"LOCAL_EXECUTOR_METRICS": "off"}):
+        with mock.patch.dict(os.environ, {"ADIN_METRICS": "off"}):
             self.assertIsNone(metrics.metrics_path())
 
 

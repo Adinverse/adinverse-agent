@@ -2,7 +2,7 @@
 """Metrics for local-model calls: every tool appends one JSONL row per unit of work (an edit, a ticket, a
 task, a question, a digest). Rows hold numbers and an optional label only — never prompt or file content.
 
-File: ${LOCAL_EXECUTOR_METRICS:-~/.local/share/local-executor/metrics.jsonl}; LOCAL_EXECUTOR_METRICS=off
+File: ${ADIN_METRICS:-~/.local/share/adinverse-agent/metrics.jsonl}; ADIN_METRICS=off
 disables recording.
 
   metrics.py                      # per day and tool
@@ -18,19 +18,19 @@ import threading
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 
+from . import paths
+
 OUTCOMES = ("green", "rejected", "need_info", "loop", "failed")
 WIB = timezone(timedelta(hours=7))
 
 
 def metrics_path():
-    env = os.environ.get("LOCAL_EXECUTOR_METRICS")
+    env = paths.env("METRICS")
     if env == "off":
         return None
     if env:
         return env
-    if os.environ.get("LE_HOME"):
-        return os.path.join(os.environ["LE_HOME"], "metrics.jsonl")
-    return os.path.join(os.environ.get("HOME", os.path.expanduser("~")), ".local/share/local-executor/metrics.jsonl")
+    return str(paths.data_dir() / "metrics.jsonl")
 
 
 class Meter:
@@ -175,7 +175,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     path = a.file or metrics_path()
     if not path:
-        print("metrics disabled (LOCAL_EXECUTOR_METRICS=off)")
+        print("metrics disabled (ADIN_METRICS=off)")
         return 0
     rows = filter_rows(load(path), a.since, a.label, a.tool)
     by = tuple(a.by.split(","))

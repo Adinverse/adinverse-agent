@@ -46,4 +46,4 @@ adin explore "<question>" --repo DIR     answer a question about a repo
 ```
 
 Pass `--kind` so the track record stays right. The model cannot edit the files named in `--check` or `--protect`, nor secrets (`.env*`, keys). Edits to test
-files are flagged in the report; check them. Per-repo notes live in `<repo>/.local-executor/`.
+files are flagged in the report; check them. Per-repo notes live in `<repo>/.adin/`.

@@ -1,12 +1,12 @@
 """Pure-logic tests for exec_edit.py — no model server needed.
 
-Run: python3 -m unittest discover tools/local-executor/tests
+Run: python3 -m unittest discover tests
 """
 import os
 import sys
 import unittest
 
-from local_executor import exec_edit
+from adinverse_agent import exec_edit
 
 SRC = (
     "export function a() {\n"
@@ -98,7 +98,7 @@ class BatchParseTest(unittest.TestCase):
 class UseColor(unittest.TestCase):
     def test_env_overrides(self):
         from unittest import mock
-        from local_executor import exec_edit
+        from adinverse_agent import exec_edit
         with mock.patch.dict(os.environ, {"FORCE_COLOR": "1"}, clear=False):
             os.environ.pop("NO_COLOR", None)
             self.assertTrue(exec_edit.use_color())
@@ -108,22 +108,22 @@ class UseColor(unittest.TestCase):
 
 class NeedsInfo(unittest.TestCase):
     def test_edit_status_is_not_a_question(self):
-        from local_executor import exec_edit
+        from adinverse_agent import exec_edit
         self.assertIsNone(exec_edit.needs_info({"status": "edit", "old_str": "a", "new_str": "b", "question": ""}))
 
     def test_question_is_returned(self):
-        from local_executor import exec_edit
+        from adinverse_agent import exec_edit
         q = exec_edit.needs_info({"status": "need_info", "old_str": "", "new_str": "", "question": "send lines 40-60"})
         self.assertEqual(q, "send lines 40-60")
 
     def test_empty_question_gets_a_default(self):
-        from local_executor import exec_edit
+        from adinverse_agent import exec_edit
         self.assertIn("more information", exec_edit.needs_info({"status": "need_info", "question": " "}))
 
 
 class GroupByFile(unittest.TestCase):
     def test_same_file_stays_together_in_order(self):
-        from local_executor import exec_edit
+        from adinverse_agent import exec_edit
         jobs = [exec_edit.Job("a.ts", "1", "x"), exec_edit.Job("b.ts", "2", "x"), exec_edit.Job("a.ts", "3", "x")]
         groups = exec_edit.group_by_file(jobs)
         self.assertEqual([[j.spec for j in g] for g in groups], [["1", "3"], ["2"]])
@@ -144,27 +144,27 @@ class IsLoopingTest(unittest.TestCase):
 class SamplingTest(unittest.TestCase):
     def test_env_json_whitelisted(self):
         from unittest import mock
-        with mock.patch.dict(os.environ, {"LOCAL_EXECUTOR_SAMPLING": '{"repeat_penalty": 1.1, "evil": 1}'}):
+        with mock.patch.dict(os.environ, {"ADIN_SAMPLING": '{"repeat_penalty": 1.1, "evil": 1}'}):
             self.assertEqual(exec_edit.sampling_params(), {"repeat_penalty": 1.1})
 
     def test_unset_uses_bench_default(self):
         from unittest import mock
-        env = {k: v for k, v in os.environ.items() if k != "LOCAL_EXECUTOR_SAMPLING"}
+        env = {k: v for k, v in os.environ.items() if k != "ADIN_SAMPLING"}
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(exec_edit.sampling_params(), {"frequency_penalty": 0.3})
 
     def test_template_kwargs_merge(self):
         from unittest import mock
-        with mock.patch.dict(os.environ, {"LOCAL_EXECUTOR_TEMPLATE_KWARGS": '{"enable_thinking": false}'}):
+        with mock.patch.dict(os.environ, {"ADIN_TEMPLATE_KWARGS": '{"enable_thinking": false}'}):
             self.assertEqual(exec_edit.template_kwargs("low"), {"reasoning_effort": "low", "enable_thinking": False})
-        with mock.patch.dict(os.environ, {"LOCAL_EXECUTOR_TEMPLATE_KWARGS": ""}):
+        with mock.patch.dict(os.environ, {"ADIN_TEMPLATE_KWARGS": ""}):
             self.assertEqual(exec_edit.template_kwargs("medium"), {"reasoning_effort": "medium", "enable_thinking": False})
 
     def test_empty_and_bad(self):
         from unittest import mock
-        with mock.patch.dict(os.environ, {"LOCAL_EXECUTOR_SAMPLING": ""}):
+        with mock.patch.dict(os.environ, {"ADIN_SAMPLING": ""}):
             self.assertEqual(exec_edit.sampling_params(), {})
-        with mock.patch.dict(os.environ, {"LOCAL_EXECUTOR_SAMPLING": "not json"}):
+        with mock.patch.dict(os.environ, {"ADIN_SAMPLING": "not json"}):
             with self.assertRaises(ValueError):
                 exec_edit.sampling_params()
 

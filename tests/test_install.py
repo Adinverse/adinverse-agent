@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from local_executor import install
+from adinverse_agent import install
 
 
 class InstallTest(unittest.TestCase):

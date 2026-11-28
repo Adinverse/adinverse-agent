@@ -47,7 +47,7 @@ once; add surrounding lines to make it unique. Keep edits small.
 - The same failure on three checks in a row ends the run, so change approach instead of repeating yourself.
 - Read-only (the check reads them; change the code, not these): {ro}.
 - Secrets are denied for read and write: .git/, .env* (except .env.example), *.pem, *.key, id_rsa*, \
-id_ed25519*, credentials*, and the globs in .local-executor/deny. Do not try to work around a denied path."""
+id_ed25519*, credentials*, and the globs in .adin/deny. Do not try to work around a denied path."""
 
 
 def goal_block(goal: str, resume_log: Optional[List[str]], answer: Optional[str]) -> str:

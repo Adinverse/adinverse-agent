@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 from pathlib import Path
 
-from local_executor import bench_agent
+from adinverse_agent import bench_agent
 
 
 class FixtureTest(unittest.TestCase):

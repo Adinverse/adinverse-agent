@@ -1,4 +1,4 @@
-"""CLI tests: subprocesses with LE_HOME in a temp dir, LE_AUTOSTART=0 and a scripted fake model."""
+"""CLI tests: subprocesses with ADIN_HOME in a temp dir, ADIN_AUTOSTART=0 and a scripted fake model."""
 import json
 import os
 import signal
@@ -9,7 +9,7 @@ import time
 import unittest
 from pathlib import Path
 
-from local_executor import cli, metrics
+from adinverse_agent import cli, metrics
 
 ROOT = Path(__file__).resolve().parent.parent
 ADIN = str(ROOT / "adin")
@@ -34,14 +34,14 @@ class CliCase(unittest.TestCase):
         subprocess.run(g + ["init", "-q"], check=True)
         subprocess.run(g + ["add", "."], check=True)
         subprocess.run(g + ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"], check=True)
-        self.env = {**os.environ, "LE_HOME": str(self.home), "LE_AUTOSTART": "0"}
-        self.env.pop("LOCAL_EXECUTOR_METRICS", None)
-        self.env.pop("LE_FAKE_SCRIPT", None)
+        self.env = {**os.environ, "ADIN_HOME": str(self.home), "ADIN_AUTOSTART": "0"}
+        self.env.pop("ADIN_METRICS", None)
+        self.env.pop("ADIN_FAKE_SCRIPT", None)
 
     def script(self, entries, **extra):
         f = Path(self.tmp.name) / "script.json"
         f.write_text(json.dumps(entries))
-        return {**self.env, "LE_FAKE_SCRIPT": str(f), **extra}
+        return {**self.env, "ADIN_FAKE_SCRIPT": str(f), **extra}
 
     def adin(self, *args, env=None, cwd=None, timeout=60):
         return subprocess.run([sys.executable, ADIN, *args], capture_output=True, text=True, env=env or self.env,
@@ -76,7 +76,7 @@ class TestRun(CliCase):
         self.assertEqual(data["outcome"], "green")
 
     def test_server_down_no_autostart_exits_2(self):
-        env = {**self.env, "LE_URL": "http://127.0.0.1:9/v1/chat/completions"}
+        env = {**self.env, "ADIN_URL": "http://127.0.0.1:9/v1/chat/completions"}
         r = self.adin("run", "x", "--check", CHECK_CMD, env=env)
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("do the task yourself", r.stdout)
@@ -84,7 +84,7 @@ class TestRun(CliCase):
 
     def test_busy_exits_5(self):
         holder = subprocess.Popen(
-            [sys.executable, "-c", "import sys,time\nfrom local_executor import server\n"
+            [sys.executable, "-c", "import sys,time\nfrom adinverse_agent import server\n"
              "with server.gpu_lock(5):\n print('held', flush=True); time.sleep(20)"],
             stdout=subprocess.PIPE, text=True, env=self.env, cwd=ROOT)
         self.addCleanup(lambda: (holder.kill(), holder.wait(), holder.stdout.close()))
@@ -160,7 +160,7 @@ class TestFixRound(CliCase):
 
     def test_queue_notice_and_queue_s(self):
         holder = subprocess.Popen(
-            [sys.executable, "-c", "import time\nfrom local_executor import server\n"
+            [sys.executable, "-c", "import time\nfrom adinverse_agent import server\n"
              "with server.gpu_lock(5):\n print('held', flush=True); time.sleep(1.5)"],
             stdout=subprocess.PIPE, text=True, env=self.env, cwd=ROOT)
         self.addCleanup(lambda: (holder.kill(), holder.wait(), holder.stdout.close()))
@@ -176,7 +176,7 @@ class TestFixRound(CliCase):
 
     def test_busy_writes_row(self):
         holder = subprocess.Popen(
-            [sys.executable, "-c", "import time\nfrom local_executor import server\n"
+            [sys.executable, "-c", "import time\nfrom adinverse_agent import server\n"
              "with server.gpu_lock(5):\n print('held', flush=True); time.sleep(20)"],
             stdout=subprocess.PIPE, text=True, env=self.env, cwd=ROOT)
         self.addCleanup(lambda: (holder.kill(), holder.wait(), holder.stdout.close()))
@@ -189,7 +189,7 @@ class TestFixRound(CliCase):
         self.assertIn(row["run_id"], r.stdout)
 
     def test_server_down_writes_row(self):
-        env = {**self.env, "LE_URL": "http://127.0.0.1:9/v1/chat/completions"}
+        env = {**self.env, "ADIN_URL": "http://127.0.0.1:9/v1/chat/completions"}
         self.adin("run", "x", "--check", CHECK_CMD, env=env)
         self.assertEqual(self.last_row()["run_outcome"], "server_down")
 
@@ -209,7 +209,7 @@ class TestFixRound(CliCase):
 
     def test_interrupt_in_lock_wait_says_nothing_changed(self):
         holder = subprocess.Popen(
-            [sys.executable, "-c", "import time\nfrom local_executor import server\n"
+            [sys.executable, "-c", "import time\nfrom adinverse_agent import server\n"
              "with server.gpu_lock(5):\n print('held', flush=True); time.sleep(20)"],
             stdout=subprocess.PIPE, text=True, env=self.env, cwd=ROOT)
         self.addCleanup(lambda: (holder.kill(), holder.wait(), holder.stdout.close()))
@@ -228,7 +228,7 @@ class TestFixRound(CliCase):
         env = self.script([EDIT])
         f = Path(self.tmp.name) / "bad.json"
         f.write_text("{not json")
-        env["LE_FAKE_SCRIPT"] = str(f)
+        env["ADIN_FAKE_SCRIPT"] = str(f)
         r = self.adin("run", "x", "--check", CHECK_CMD, env=env)
         self.assertEqual(r.returncode, 1)
         self.assertTrue(r.stdout.startswith("⏺ adin: ERROR"), r.stdout)
@@ -242,10 +242,10 @@ class TestFixRound(CliCase):
         import threading
         from contextlib import redirect_stdout
         from unittest import mock
-        from local_executor.tools import RestoreIncomplete, Workspace
+        from adinverse_agent.tools import RestoreIncomplete, Workspace
         f = Path(self.tmp.name) / "s.json"
         f.write_text(json.dumps([EDIT, {"action": "read", "args": {"path": "calc.py"}, "note": "z", "_sleep": 30}]))
-        env = {**self.env, "LE_FAKE_SCRIPT": str(f)}
+        env = {**self.env, "ADIN_FAKE_SCRIPT": str(f)}
         for extra, key in (([], "text"), (["--json"], "json")):
             (self.repo / "calc.py").write_text(BROKEN)
             buf = io.StringIO()
@@ -325,7 +325,7 @@ class TestOther(CliCase):
         self.assertEqual(self.run_green().returncode, 0)
         r = self.adin("visualize", "--last", "--no-follow")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("╭─ local-executor", r.stdout)
+        self.assertIn("╭─ adin", r.stdout)
         self.assertIn("goal: fix total", r.stdout)
         self.assertIn("⏺ Done — GREEN", r.stdout)
         self.assertNotIn("\x1b[", r.stdout)
@@ -338,14 +338,14 @@ class TestOther(CliCase):
                        extra={"run_id": "20261128-101010-abcd", "repo": "r"})
         root = Path(self.tmp.name) / "projects"
         root.mkdir()
-        r = self.adin("stats", "--since", "7d", "--label", "ops", env={**self.env, "LE_CLAUDE_PROJECTS": str(root)})
+        r = self.adin("stats", "--since", "7d", "--label", "ops", env={**self.env, "ADIN_CLAUDE_PROJECTS": str(root)})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("ops | 1 | 100% | n/a | n/a", r.stdout)
 
     def test_triage_preset_from_any_cwd(self):
         r = self.adin("triage", "--preset", "example", "--repo", str(self.repo), cwd=self.plain)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue((self.repo / ".local-executor" / "triage.toml").is_file())
+        self.assertTrue((self.repo / ".adin" / "triage.toml").is_file())
 
     def test_parse_duration(self):
         self.assertEqual([cli.parse_duration(x) for x in ("20m", "90s", "1h")], [1200, 90, 3600])
@@ -353,7 +353,7 @@ class TestOther(CliCase):
             cli.parse_duration("soon")
 
     def test_server_status_down(self):
-        env = {**self.env, "LE_URL": "http://127.0.0.1:9/v1/chat/completions"}
+        env = {**self.env, "ADIN_URL": "http://127.0.0.1:9/v1/chat/completions"}
         r = self.adin("server", "status", env=env)
         self.assertEqual(r.returncode, 1)
         self.assertIn("not running", r.stdout)

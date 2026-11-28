@@ -3,7 +3,7 @@ import os
 import sys
 import unittest
 
-from local_executor import task
+from adinverse_agent import task
 
 TSV = """# name\ttask\ttest\tregion...
 audit-checkout\tt1.md\tgo test ./r -run TestAudit/checkout\tr/routers.go::func registerCheckout

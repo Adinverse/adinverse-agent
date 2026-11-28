@@ -4,20 +4,20 @@ import threading
 import time
 import unittest
 
-from local_executor import events
+from adinverse_agent import events
 
 
 class EventsTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.old = os.environ.get("LE_HOME")
-        os.environ["LE_HOME"] = self.tmp.name
+        self.old = os.environ.get("ADIN_HOME")
+        os.environ["ADIN_HOME"] = self.tmp.name
 
     def tearDown(self):
         if self.old is None:
-            os.environ.pop("LE_HOME", None)
+            os.environ.pop("ADIN_HOME", None)
         else:
-            os.environ["LE_HOME"] = self.old
+            os.environ["ADIN_HOME"] = self.old
         self.tmp.cleanup()
 
     def test_emit_and_read(self):
@@ -95,7 +95,7 @@ class EventsTest(unittest.TestCase):
             self.skipTest("root ignores permissions")
         ro = os.path.join(self.tmp.name, "ro")
         os.mkdir(ro, 0o500)
-        os.environ["LE_HOME"] = ro
+        os.environ["ADIN_HOME"] = ro
         try:
             w = events.EventWriter("x")
             w.emit("run_start")

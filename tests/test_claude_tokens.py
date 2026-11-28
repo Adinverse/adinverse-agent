@@ -1,4 +1,4 @@
-"""Claude turns per delegated `le run` — synthetic Claude Code session transcripts."""
+"""Claude turns per delegated `adin run` — synthetic Claude Code session transcripts."""
 import json
 import tempfile
 import os
@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 from pathlib import Path
 
-from local_executor import claude_tokens
+from adinverse_agent import claude_tokens
 
 RUN = "20261128-101500-ab12"
 
@@ -33,7 +33,7 @@ def session_lines(run=RUN):
     return [
         prompt("2026-11-28T10:00:00Z", "fix the bug"),
         assistant("2026-11-28T10:00:05Z", "m1", [
-            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "le run --check x 'fix'"}}], 10),
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "adin run --check x 'fix'"}}], 10),
         tool_result("2026-11-28T10:01:00Z", "t1", f"GREEN\nrun: {run}\n"),
         assistant("2026-11-28T10:01:05Z", "m2", [{"type": "text", "text": "reviewed"}], 20),
         prompt("2026-11-28T10:05:00Z", "next task"),

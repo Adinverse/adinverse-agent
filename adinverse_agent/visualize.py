@@ -64,7 +64,7 @@ def _box(ev: dict, p, width: int) -> list:
                 lead = label if first else " " * len(label)
                 rows.append(f"{p.DIM}│{p.X} {(lead + c)[:inner].ljust(inner)} {p.DIM}│{p.X}")
                 first = False
-    title = "─ local-executor "
+    title = "─ adin "
     top = f"{p.DIM}╭{title}{'─' * (bw - 2 - len(title))}╮{p.X}"
     return [top] + rows + [f"{p.DIM}╰{'─' * (bw - 2)}╯{p.X}"]
 
