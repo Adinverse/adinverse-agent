@@ -235,6 +235,13 @@ user can read, edit and delete. Chosen by the user: all three below in v1.
   `codegraph explore "<query>"` and returns capped output, so it locates code by symbol and call path instead of
   wide greps. Repos without it work as before.
 
+Later, not v1: another inference engine. The tool only needs an OpenAI-compatible server with `json_schema`
+(`LE_URL`). colibri (github.com/JustVugg/colibri) fits that (`/v1`, `response_format` json_schema) and runs MoE
+models with experts in RAM or on NVMe. On this PC (16 GB VRAM, 30 GB RAM, ~7 GB free) the models it could run
+(Qwen3.6-35B-A3B ~30 tok/s, Inkling-2-Mini ~40 tok/s) are not clearly better coders than the dense 27B, and the
+big ones need ≥ 54 GB RAM. Add a `colibri` server profile and compare with `le bench` after v1, or when RAM grows.
+(User asked 2026-11-28.)
+
 Later, not v1: after a few hundred green runs, a LoRA on a small model trained on the example bank, on a rented
 GPU.
 
