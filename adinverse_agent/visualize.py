@@ -11,7 +11,7 @@ from .client import model_name
 IDLE_S = 30.0          # no new event for this long AND the writer's pid dead: the run is gone, stop following
 EDIT_ROWS = 20         # diff / read lines shown before "… N more"
 CTX_BUDGET = 48000
-SPACED = ("run_start", "action", "run_end", "ask", "rollback")  # printed after a blank line
+SPACED = ("run_start", "action", "run_end", "ask", "rollback", "stage")  # printed after a blank line
 TITLES = {"grep": "Grep", "read": "Read", "edit": "Update", "create": "Create", "check": "Check",
           "symbols": "Symbols", "list": "List", "done": "Finish"}
 OUTCOMES = {"green": "GREEN", "red": "RED", "ask": "NEEDS ANSWER"}
@@ -133,6 +133,12 @@ def render_event(ev: dict, color: bool, width: int, elapsed=None) -> str:
         action, ok = ev.get("action"), ev.get("ok")
         if action in ("check", "ask"):
             return ""
+        if action == "plan" and ok:
+            out.append(f"  {p.DIM}⎿{p.X}  {p.G}{p.B}✓ Plan ready{p.X}")
+            for ln in str(ev.get("detail", "")).splitlines():
+                for w in style.wrap_text(ln, max(10, width - 6)) or [""]:
+                    out.append(f"{p.DIM}     {w}{p.X}")
+            return "\n".join(out)
         if action in ("edit", "create"):
             if ok:
                 return ""
@@ -160,6 +166,13 @@ def render_event(ev: dict, color: bool, width: int, elapsed=None) -> str:
             out.append(f"{p.DIM}     … +{len(rows) - EDIT_ROWS} lines{p.X}")
     elif t == "check":
         out.append(f"  {p.DIM}⎿{p.X}  {_check_line(ev, p, width - 6)}")
+    elif t == "stage":
+        if ev.get("stage") == "plan":
+            label = f"plan · thinking · up to {ev.get('steps', '?')} steps"
+        else:
+            label = f"execute · up to {ev.get('steps', '?')} steps"
+        rule = f"── {label} "
+        out.append(f"{p.ORANGE}{p.B}{rule}{'─' * max(0, min(width, 76) - len(rule))}{p.X}")
     elif t == "rollback":
         out.append(f"{p.Y}↶ rolled back: {_fit(ev.get('reason', ''), width - 16)}{p.X}")
     elif t == "ask":
