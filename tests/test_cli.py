@@ -106,6 +106,21 @@ class TestRun(CliCase):
         self.assertRegex(row["run_id"], r"^\d{8}-\d{6}-[0-9a-f]{4}$")
         self.assertTrue((self.home / "runs" / row["run_id"] / "run.json").is_file())
 
+    def test_kind_in_metrics_row(self):
+        r = self.run_green("--kind", "rename")
+        self.assertNotIn("guessed", r.stderr)
+        row = metrics.load(str(self.home / "metrics.jsonl"))[0]
+        self.assertEqual(row["kind"], "rename")
+        self.assertIn("wall_s", row)
+
+    def test_guessed_kind_progress_line(self):
+        r = self.run_green()
+        self.assertIn("adin: kind=fix (guessed; pass --kind to set)", r.stderr)
+        self.assertEqual(metrics.load(str(self.home / "metrics.jsonl"))[0]["kind"], "fix")
+
+    def test_bad_kind_exits_4(self):
+        self.assertEqual(self.adin("run", "x", "--check", "true", "--kind", "bogus").returncode, 4)
+
     def test_brief_from_file_and_bad_brief(self):
         b = Path(self.tmp.name) / "brief.txt"
         b.write_text("some context")
