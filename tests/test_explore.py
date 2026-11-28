@@ -3,7 +3,7 @@ import os
 import sys
 import unittest
 
-from local_executor import explore
+from adinverse_agent import explore
 
 FILES = {
     "a/router.go": "package a\n\nfunc (r *Router) registerFoo() {\n\tg := r.Group(\"/foo\")\n\tg.Use(Audit())\n}\n",

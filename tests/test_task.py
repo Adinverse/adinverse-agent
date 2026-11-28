@@ -1,6 +1,6 @@
 """Pure-logic tests for task.py — no model server needed.
 
-Run: python3 -m unittest discover tools/local-executor/tests
+Run: python3 -m unittest discover tests
 """
 import io
 import os
@@ -9,8 +9,8 @@ import tempfile
 import time
 import unittest
 
-from local_executor import task
-from local_executor.exec_edit import View
+from adinverse_agent import task
+from adinverse_agent.exec_edit import View
 
 SRC = "\n".join(f"line {n}" for n in range(1, 21)) + "\n"
 

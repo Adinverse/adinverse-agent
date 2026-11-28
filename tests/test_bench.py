@@ -3,7 +3,7 @@ import os
 import sys
 import unittest
 
-from local_executor import bench
+from adinverse_agent import bench
 
 
 class RunResultTest(unittest.TestCase):

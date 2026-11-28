@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from local_executor import client, paths, server
+from adinverse_agent import client, paths, server
 
 
 class WatchdogTest(unittest.TestCase):
@@ -25,7 +25,7 @@ class HomeTestCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        p = mock.patch.dict(os.environ, {"LE_HOME": self.tmp.name})
+        p = mock.patch.dict(os.environ, {"ADIN_HOME": self.tmp.name})
         p.start()
         self.addCleanup(p.stop)
 
@@ -39,7 +39,7 @@ class GpuLockTest(HomeTestCase):
     def test_gpu_lock_times_out(self):
         holder = subprocess.Popen([sys.executable, "-c", textwrap.dedent("""
             import time
-            from local_executor import server
+            from adinverse_agent import server
             with server.gpu_lock(5):
                 print("held", flush=True)
                 time.sleep(10)
@@ -66,7 +66,7 @@ class GpuLockTest(HomeTestCase):
 class BuildCmdTest(unittest.TestCase):
     def test_default_profile_flags(self):
         with mock.patch.dict(os.environ, {}, clear=False):
-            for k in ("LE_PROFILE", "LOCAL_EXECUTOR_PROFILE", "LE_SLOTS", "LE_SERVER_ARGS"):
+            for k in ("ADIN_PROFILE", "LE_PROFILE", "LOCAL_EXECUTOR_PROFILE", "ADIN_SLOTS", "ADIN_SERVER_ARGS"):
                 os.environ.pop(k, None)
             cmd = server.build_cmd(llama="/x/llama-server", model="/x/m.gguf", port=8090)
         s = " ".join(cmd)
@@ -91,7 +91,7 @@ class WatchdogProcessTest(HomeTestCase):
         self.addCleanup(os.chdir, old)
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         with mock.patch.dict(os.environ, env, clear=True):
-            os.environ["LE_HOME"] = self.tmp.name
+            os.environ["ADIN_HOME"] = self.tmp.name
             server._spawn_watchdog()
         pid = int((Path(self.tmp.name) / "watchdog.pid").read_text())
         self.addCleanup(lambda: os.kill(pid, 9) if server._live(pid) else None)
@@ -150,14 +150,14 @@ class EnsureUpTest(HomeTestCase):
         return str(p), str(model)
 
     def test_autostart_off_raises(self):
-        with mock.patch.dict(os.environ, {"LE_AUTOSTART": "0"}), \
+        with mock.patch.dict(os.environ, {"ADIN_AUTOSTART": "0"}), \
                 mock.patch.object(client, "URL", "http://127.0.0.1:1/v1/chat/completions"):
             with self.assertRaises(client.ServerDown):
                 server.ensure_up()
 
     def test_oom_in_log_fails_fast(self):
         llama, model = self._fake('echo "ggml_cuda: failed to allocate buffer" >&2\nsleep 30\n')
-        env = {"LE_LLAMA_SERVER": llama, "LE_MODEL": model}
+        env = {"ADIN_LLAMA_SERVER": llama, "ADIN_MODEL": model}
         with mock.patch.dict(os.environ, env), \
                 mock.patch.object(client, "URL", "http://127.0.0.1:1/v1/chat/completions"), \
                 mock.patch.object(server, "_spawn_watchdog"):
@@ -168,14 +168,14 @@ class EnsureUpTest(HomeTestCase):
 
     def test_process_exit_fails_fast(self):
         llama, model = self._fake("exit 3\n")
-        with mock.patch.dict(os.environ, {"LE_LLAMA_SERVER": llama, "LE_MODEL": model}), \
+        with mock.patch.dict(os.environ, {"ADIN_LLAMA_SERVER": llama, "ADIN_MODEL": model}), \
                 mock.patch.object(client, "URL", "http://127.0.0.1:1/v1/chat/completions"), \
                 mock.patch.object(server, "_spawn_watchdog"):
             with self.assertRaisesRegex(client.ServerDown, "exited"):
                 server.ensure_up(timeout=30)
 
     def test_missing_binary(self):
-        with mock.patch.dict(os.environ, {"LE_LLAMA_SERVER": "/nonexistent/llama"}), \
+        with mock.patch.dict(os.environ, {"ADIN_LLAMA_SERVER": "/nonexistent/llama"}), \
                 mock.patch.object(client, "URL", "http://127.0.0.1:1/v1/chat/completions"):
             with self.assertRaisesRegex(client.ServerDown, "not found"):
                 server.ensure_up()

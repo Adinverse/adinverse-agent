@@ -8,8 +8,8 @@ import time
 import unittest
 from unittest import mock
 
-from local_executor import events, visualize
-from local_executor.events import EventWriter
+from adinverse_agent import events, visualize
+from adinverse_agent.events import EventWriter
 
 W = 80
 
@@ -27,14 +27,14 @@ def dead_pid() -> int:
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.old = os.environ.get("LE_HOME")
-        os.environ["LE_HOME"] = self.tmp.name
+        self.old = os.environ.get("ADIN_HOME")
+        os.environ["ADIN_HOME"] = self.tmp.name
 
     def tearDown(self):
         if self.old is None:
-            os.environ.pop("LE_HOME", None)
+            os.environ.pop("ADIN_HOME", None)
         else:
-            os.environ["LE_HOME"] = self.old
+            os.environ["ADIN_HOME"] = self.old
         self.tmp.cleanup()
 
 
@@ -45,7 +45,7 @@ START = {"type": "run_start", "goal": "fix rounding", "check": "npx vitest", "re
 class RenderTest(unittest.TestCase):
     def test_box_header(self):
         out = r(START)
-        for s in ("╭─ local-executor", "goal: fix rounding", "check: npx vitest", "╰"):
+        for s in ("╭─ adin", "goal: fix rounding", "check: npx vitest", "╰"):
             self.assertIn(s, out)
         self.assertIn("✻", out)
         self.assertTrue(all(len(ln) <= W for ln in out.splitlines()), out)
@@ -128,7 +128,7 @@ class RenderTest(unittest.TestCase):
     def test_box_narrow_width(self):
         out = visualize.render_event(START, False, 30)
         top = [ln for ln in out.splitlines() if ln.startswith("╭")][0]
-        self.assertTrue(top.startswith("╭─ local-executor ") and top.endswith("─╮"), top)
+        self.assertTrue(top.startswith("╭─ adin ") and top.endswith("─╮"), top)
         self.assertIn("╰", out)
         self.assertTrue(all(len(ln) <= 30 for ln in out.splitlines()[1:]), out)
 
@@ -176,7 +176,7 @@ class WatchTest(Base):
         out = io.StringIO()
         self.assertEqual(visualize.watch(None, follow=False, out=out), 0)
         text = out.getvalue()
-        self.assertLess(text.index("╭─ local-executor"), text.index("Done"))
+        self.assertLess(text.index("╭─ adin"), text.index("Done"))
         self.assertTrue(text.rstrip().splitlines()[-1].strip().startswith(("⏺ Done", "⎿")))
         self.assertNotIn("\x1b[", text)
 

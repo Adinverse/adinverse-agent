@@ -15,10 +15,11 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from . import paths
 from .task import apply_edit_lenient
 
 DENY = ["*.pem", "*.key", "id_rsa*", "id_ed25519*", "credentials*"]
-DENY_FILE = ".local-executor/deny"
+DENY_FILES = tuple(f"{d}/deny" for d in paths.REPO_DIRS)  # both stay protected: .adin/ must not shadow the old file
 LINE_CAP = 400
 SYMBOLS_CAP = 6000
 SYMBOLS_TIMEOUT = 30
@@ -212,14 +213,14 @@ class Workspace:
         # Each entry is kept both as given (normalised) and as its realpath, so a protected symlink also protects
         # its target; a directory protects everything under it.
         self.protected = set()
-        for p in set(protected) | {DENY_FILE}:
+        for p in set(protected) | set(DENY_FILES):
             lex = os.path.normpath(os.path.relpath(p, self.root) if os.path.isabs(p) else p)
             real = os.path.realpath(self.root / lex)
             for cand in (lex, os.path.relpath(real, self.root)):
                 if cand not in (".", "") and not cand.startswith(".."):
                     self.protected.add(cand)
         self.deny = list(deny_extra)
-        deny_file = self.root / DENY_FILE
+        deny_file = paths.repo_dir(self.root) / "deny"
         if deny_file.is_file():
             for ln in deny_file.read_text(errors="replace").splitlines():
                 ln = ln.strip()

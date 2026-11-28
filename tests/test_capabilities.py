@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from local_executor import capabilities as cap
+from adinverse_agent import capabilities as cap
 
 ADIN = str(Path(__file__).resolve().parents[1] / "adin")
 
@@ -76,8 +76,8 @@ class TestCapabilities(unittest.TestCase):
 class TestCli(unittest.TestCase):
     def test_capabilities_command(self):
         with tempfile.TemporaryDirectory() as t:
-            env = {**os.environ, "LE_HOME": t, "LE_AUTOSTART": "0", "LE_URL": "http://127.0.0.1:1/v1/chat/completions"}
-            env.pop("LOCAL_EXECUTOR_METRICS", None)
+            env = {**os.environ, "ADIN_HOME": t, "ADIN_AUTOSTART": "0", "ADIN_URL": "http://127.0.0.1:1/v1/chat/completions"}
+            env.pop("ADIN_METRICS", None)
             r = subprocess.run([sys.executable, ADIN, "capabilities", "--json"], capture_output=True, text=True,
                                env=env, cwd=t, timeout=60)
             self.assertEqual(r.returncode, 0, r.stderr)

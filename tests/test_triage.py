@@ -5,8 +5,8 @@ import unittest
 import tempfile
 from pathlib import Path
 
-from local_executor import triage
-from local_executor.triage import (Guardrails as Rails, Hit, clean_term, install_preset, is_locale, load_guardrails,
+from adinverse_agent import triage
+from adinverse_agent.triage import (Guardrails as Rails, Hit, clean_term, install_preset, is_locale, load_guardrails,
                                    merge_terms, preset_path, quoted_strings)
 
 # The v1 guardrail tests run unchanged against the bukumed preset (v1's default repo was next-emr).
@@ -161,7 +161,7 @@ class RepoConfig(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
 
     def write(self, text):
-        d = self.repo / ".local-executor"
+        d = self.repo / ".adin"
         d.mkdir()
         (d / "triage.toml").write_text(text)
 
@@ -188,7 +188,7 @@ class RepoConfig(unittest.TestCase):
 
     def test_install_preset_roundtrip(self):
         dest = install_preset("bukumed", self.repo)
-        self.assertEqual(dest, self.repo / ".local-executor" / "triage.toml")
+        self.assertEqual(dest, self.repo / ".adin" / "triage.toml")
         self.assertEqual(load_guardrails(self.repo), RAILS)
 
     def test_unknown_preset(self):

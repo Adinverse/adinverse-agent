@@ -7,8 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from local_executor import tools
-from local_executor.tools import Denied, EditRejected, Unavailable, Workspace
+from adinverse_agent import tools
+from adinverse_agent.tools import Denied, EditRejected, Unavailable, Workspace
 
 
 def git(repo, *args):
@@ -67,7 +67,7 @@ class DenyTest(RepoCase):
         self.assertIn("export const k", ws.read("src/translationKeys.ts"))
 
     def test_deny_file_extends(self):
-        self.write(".local-executor/deny", "# comment\n\nsecrets/*\n")
+        self.write(".adin/deny", "# comment\n\nsecrets/*\n")
         self.write("secrets/a.txt", "x\n")
         ws = self.ws()
         with self.assertRaises(Denied):

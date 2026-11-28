@@ -10,9 +10,10 @@ import urllib.error
 import urllib.request
 from typing import Callable, NamedTuple
 
+from . import paths
+
 DEFAULT_URL = "http://127.0.0.1:8090/v1/chat/completions"
-# LE_URL is the v2 name; LOCAL_EXECUTOR_URL is kept so ported v1 tools keep working.
-URL = os.environ.get("LE_URL") or os.environ.get("LOCAL_EXECUTOR_URL") or DEFAULT_URL
+URL = paths.env("URL", DEFAULT_URL)
 _MODEL_NAME = None
 
 
@@ -76,26 +77,27 @@ SAMPLING_KEYS = {"repeat_penalty", "repeat_last_n", "presence_penalty", "frequen
 
 
 def sampling_params() -> dict:
-    """Extra llama.cpp sampling fields from LOCAL_EXECUTOR_SAMPLING (JSON), e.g. '{"repeat_penalty": 1.1}'.
+    """Extra llama.cpp sampling fields from ADIN_SAMPLING (JSON), e.g. '{"repeat_penalty": 1.1}'.
     Unknown keys are dropped so the env cannot change the prompt, schema or token limits. Unset = DEFAULT_SAMPLING
     (won the bench, see README "Reasoning loops"); set it to '' to send plain sampling."""
-    if "LOCAL_EXECUTOR_SAMPLING" not in os.environ:
+    raw = paths.env_raw("SAMPLING")
+    if raw is None:
         return dict(DEFAULT_SAMPLING)
-    raw = os.environ["LOCAL_EXECUTOR_SAMPLING"].strip()
+    raw = raw.strip()
     if not raw:
         return {}
     try:
         d = json.loads(raw)
     except ValueError as e:
-        raise ValueError(f"LOCAL_EXECUTOR_SAMPLING is not JSON: {raw!r}") from e
+        raise ValueError(f"ADIN_SAMPLING is not JSON: {raw!r}") from e
     return {k: v for k, v in d.items() if k in SAMPLING_KEYS}
 
 
 def template_kwargs(effort: str) -> dict:
     """chat_template_kwargs for whichever model the server runs: gpt-oss reads reasoning_effort, Qwen3 reads
     enable_thinking (off: 96% first-try vs 50% with thinking on the bench, 8x faster); each template ignores the
-    other's key. LOCAL_EXECUTOR_TEMPLATE_KWARGS (JSON) overrides, e.g. '{"enable_thinking": true}'."""
-    extra = os.environ.get("LOCAL_EXECUTOR_TEMPLATE_KWARGS", "").strip()
+    other's key. ADIN_TEMPLATE_KWARGS (JSON) overrides, e.g. '{"enable_thinking": true}'."""
+    extra = paths.env("TEMPLATE_KWARGS").strip()
     return {"reasoning_effort": effort, "enable_thinking": False, **(json.loads(extra) if extra else {})}
 
 

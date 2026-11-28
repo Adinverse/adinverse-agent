@@ -4,8 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from local_executor.context import Context, Step, cap_brief, estimate_tokens, repo_map
-from local_executor.tools import Workspace
+from adinverse_agent.context import Context, Step, cap_brief, estimate_tokens, repo_map
+from adinverse_agent.tools import Workspace
 
 
 def step(n, result=None):

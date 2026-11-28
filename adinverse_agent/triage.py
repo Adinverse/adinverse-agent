@@ -9,17 +9,17 @@ other way round. Offline model = `claude`.
 
 Usage:
   triage.py TICKET_FILE... --repo PATH|TEMPLATE [--jobs N] [--quiet]   ('-' reads stdin)
-  triage.py --repo PATH --preset NAME        install presets/NAME.toml as PATH/.local-executor/triage.toml
+  triage.py --repo PATH --preset NAME        install presets/NAME.toml as PATH/.adin/triage.toml
   TEMPLATE example: ~/Workspaces/bukumed/{repo}/.worktrees/main-ref, filled from each ticket's 'Repo:' line
 
-Per-repo guardrails live in <repo>/.local-executor/triage.toml (see load_guardrails); without it
+Per-repo guardrails live in <repo>/.adin/triage.toml (see load_guardrails); without it
 there are none beyond the model-independent checks.
 
 Routing is by the effort the ticket needs, not its Jira priority: low/medium effort -> local
 (Claude investigates, writes the failing test and the edit specs; the local model writes the code),
 high effort -> Claude does the whole ticket.
 
-Exit codes: 0 = local (delegate with `le run`), 1 = claude, 2 = claude because the local model is offline.
+Exit codes: 0 = local (delegate with `adin run`), 1 = claude, 2 = claude because the local model is offline.
 """
 import argparse
 import io
@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import List, NamedTuple
 
 from .exec_edit import URL, ReasoningLoop, View, ask_json
-from . import metrics
+from . import metrics, paths
 
 MAX_FILES = 5          # distinct source files (locale/i18n files not counted)
 MAX_EDITS = 12         # exec_edit calls the model expects to need
@@ -134,7 +134,7 @@ def is_locale(path: str) -> bool:
 
 
 class Guardrails(NamedTuple):
-    """Per-repo rules from <repo>/.local-executor/triage.toml. All empty = no extra guardrails.
+    """Per-repo rules from <repo>/.adin/triage.toml. All empty = no extra guardrails.
 
     force_claude_keywords: regexes (case-insensitive) on the ticket text; a match forces claude.
     force_claude_paths: globs; a file the model plans to change that matches forces claude.
@@ -166,8 +166,8 @@ def load_guardrails_file(path: Path) -> Guardrails:
 
 
 def load_guardrails(repo: Path) -> Guardrails:
-    """<repo>/.local-executor/triage.toml; no file = no extra guardrails."""
-    path = Path(repo) / ".local-executor" / "triage.toml"
+    """<repo>/.adin/triage.toml; no file = no extra guardrails."""
+    path = paths.repo_dir(repo) / "triage.toml"
     return load_guardrails_file(path) if path.is_file() else Guardrails()
 
 
@@ -176,11 +176,10 @@ def preset_path(name: str) -> Path:
 
 
 def install_preset(name: str, repo: Path) -> Path:
-    """Copy presets/<name>.toml to <repo>/.local-executor/triage.toml; returns the new path."""
+    """Copy presets/<name>.toml to <repo>/.adin/triage.toml; returns the new path."""
     if not re.fullmatch(r"[\w-]+", name) or not preset_path(name).is_file():
         raise ValueError(f"unknown triage preset '{name}'")
-    dest = Path(repo) / ".local-executor" / "triage.toml"
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest = paths.write_dir(repo) / "triage.toml"
     shutil.copyfile(preset_path(name), dest)
     return dest
 
@@ -307,7 +306,7 @@ class TriageView(View):
             self._print(f"{verdict.upper()}\t{key}\t{reason}{asks}")
             return
         color = self.G if verdict == "local" else self.Y
-        label = "delegate with `le run`" if verdict == "local" else "needs Claude"
+        label = "delegate with `adin run`" if verdict == "local" else "needs Claude"
         if decision.get("effort"):
             label += f" (effort: {decision['effort']})"
         self._bullet(f"Verdict: {verdict} — {label}", color)
@@ -382,7 +381,7 @@ def main():
                     help="git repo to search, or a template like ~/Workspaces/bukumed/{repo}/.worktrees/main-ref "
                          "filled from each ticket's 'Repo: <name>' line")
     ap.add_argument("--preset", metavar="NAME",
-                    help="install presets/NAME.toml as <repo>/.local-executor/triage.toml, then triage as usual")
+                    help="install presets/NAME.toml as <repo>/.adin/triage.toml, then triage as usual")
     ap.add_argument("--jobs", type=int, default=1, help="tickets triaged in parallel (server needs that many slots)")
     ap.add_argument("--quiet", action="store_true", help="one line: VERDICT<TAB>key<TAB>reason")
     a = ap.parse_args()

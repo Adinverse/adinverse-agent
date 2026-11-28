@@ -9,8 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from local_executor import agent, memory
-from local_executor.client import BadOutput, RequestRejected, ServerDown, Usage
+from adinverse_agent import agent, memory
+from adinverse_agent.client import BadOutput, RequestRejected, ServerDown, Usage
 
 CHECK_PY = '''import calc
 cases = [("add", (2, 3), 5), ("add_zero", (0, 4), 4)]
@@ -72,10 +72,10 @@ class AgentTest(unittest.TestCase):
         base = Path(self.tmp.name)
         self.home = base / "home"
         # same-size edits within one second would otherwise hit a stale calc.pyc
-        env = mock.patch.dict(os.environ, {"LE_HOME": str(self.home), "PYTHONDONTWRITEBYTECODE": "1"})
+        env = mock.patch.dict(os.environ, {"ADIN_HOME": str(self.home), "PYTHONDONTWRITEBYTECODE": "1"})
         env.start()
         self.addCleanup(env.stop)
-        os.environ.pop("LE_FAKE_SCRIPT", None)
+        os.environ.pop("ADIN_FAKE_SCRIPT", None)
         self.repo = base / "repo"
         self.make_repo(BROKEN)
 
@@ -194,7 +194,7 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(res.outcome, "red")
         self.assertEqual(self.calc(), FIXED)
         self.assertTrue(res.kept)
-        from local_executor import report
+        from adinverse_agent import report
         self.assertIn("edits kept (--keep)", report.render_text("20261128-101010-abcd", res))
         self.assertFalse(agent.run(self.cfg(steps=1), ask=Fake([GREEN_EDIT])).kept)
 
@@ -374,7 +374,7 @@ class AgentTest(unittest.TestCase):
         self.assertIn("use cents", first)
 
     def test_memory_and_examples_in_prompt(self):
-        notes = self.repo / ".local-executor" / "notes.md"
+        notes = self.repo / ".adin" / "notes.md"
         notes.parent.mkdir()
         notes.write_text("- run python3 check.py for the calc tests (r0, 2026-11-01)\n")
         memory.save_example(self.repo, "make total multiply its arguments", ["calc.py"],
@@ -407,7 +407,7 @@ class AgentTest(unittest.TestCase):
         rec = Recorder()
         res = agent.run(self.cfg(), ask=fake, events=rec)
         self.assertEqual(res.outcome, "green")
-        lines = (self.repo / ".local-executor" / "notes.md").read_text().splitlines()
+        lines = (self.repo / ".adin" / "notes.md").read_text().splitlines()
         self.assertEqual(len(lines), 2)
         self.assertTrue(lines[0].endswith(f"(test-run, {time.strftime('%Y-%m-%d')})"))
         self.assertEqual(rec.events[-1][1]["lessons"], 2)
@@ -482,21 +482,21 @@ class AgentTest(unittest.TestCase):
         res = agent.run(self.cfg(), ask=Fake([GREEN_EDIT, CHECK, DONE, kill_me]))
         self.assertEqual(res.outcome, "green")
         self.assertEqual(self.calc(), FIXED)
-        self.assertFalse((self.repo / ".local-executor" / "notes.md").exists())
+        self.assertFalse((self.repo / ".adin" / "notes.md").exists())
 
-    # ---------------------------------------------------------------- LE_FAKE_SCRIPT hook (used by Task 8)
+    # ---------------------------------------------------------------- ADIN_FAKE_SCRIPT hook (used by Task 8)
 
     def test_fake_script_env_swaps_ask(self):
         script = Path(self.tmp.name) / "script.json"
         script.write_text(json.dumps([GREEN_EDIT, CHECK, DONE]))
-        with mock.patch.dict(os.environ, {"LE_FAKE_SCRIPT": str(script)}):
+        with mock.patch.dict(os.environ, {"ADIN_FAKE_SCRIPT": str(script)}):
             res = agent.run(self.cfg())
         self.assertEqual(res.outcome, "green")
 
     def test_fake_script_raise_entry(self):
         script = Path(self.tmp.name) / "script.json"
         script.write_text(json.dumps([GREEN_EDIT, {"_raise": "ServerDown"}]))
-        with mock.patch.dict(os.environ, {"LE_FAKE_SCRIPT": str(script)}):
+        with mock.patch.dict(os.environ, {"ADIN_FAKE_SCRIPT": str(script)}):
             res = agent.run(self.cfg())
         self.assertEqual(res.outcome, "server_down")
         self.assertEqual(self.calc(), BROKEN)

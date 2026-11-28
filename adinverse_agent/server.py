@@ -1,8 +1,8 @@
 """llama-server lifecycle (autostart, 10-min idle stop) and the GPU lock that serialises runs.
 
-CLI: python3 -m local_executor.server [start|stop|status|--watchdog]
-Env: LE_URL, LE_PROFILE (qwen27b | gpt-oss), LE_LLAMA_SERVER, LE_MODEL, LE_SLOTS, LE_SERVER_ARGS,
-LE_AUTOSTART=0 (no autostart), LE_HOME. The old LOCAL_EXECUTOR_PROFILE/_MODEL/_SERVER_ARGS still work.
+CLI: python3 -m adinverse_agent.server [start|stop|status|--watchdog]
+Env: ADIN_URL, ADIN_PROFILE (qwen27b | gpt-oss), ADIN_LLAMA_SERVER, ADIN_MODEL, ADIN_SLOTS, ADIN_SERVER_ARGS,
+ADIN_AUTOSTART=0 (no autostart), ADIN_HOME. The LE_* and LOCAL_EXECUTOR_* names still work (see paths.env).
 """
 import contextlib
 import fcntl
@@ -27,17 +27,13 @@ class Busy(Exception):
     """The GPU lock stayed taken for the whole wait."""
 
 
-def _env(name: str, default: str = "") -> str:
-    return os.environ.get(f"LE_{name}") or os.environ.get(f"LOCAL_EXECUTOR_{name}") or default
-
-
 def _port() -> int:
     return urlparse(client.URL).port or 8090
 
 
 def build_cmd(profile: str = "", model: str = "", llama: str = "", port: int = 8090, extra: str = "") -> list[str]:
     """llama-server argv. Default qwen27b: one 48k slot, q4 KV cache (fits 16 GB). gpt-oss kept as the alternative."""
-    profile = profile or _env("PROFILE", "qwen27b")
+    profile = profile or paths.env("PROFILE", "qwen27b")
     home = Path.home()
     if profile == "gpt-oss":
         dflt_model, flags = home / "models/gpt-oss-20b/gpt-oss-20b-MXFP4.gguf", ["-c", "32768", "-np", "4"]
@@ -46,12 +42,12 @@ def build_cmd(profile: str = "", model: str = "", llama: str = "", port: int = 8
         flags = ["-c", "49152", "-np", "1", "-ctk", "q4_0", "-ctv", "q4_0"]
     else:
         raise ServerDown(f"unknown profile {profile!r} (qwen27b | gpt-oss)")
-    if (slots := _env("SLOTS")):
+    if (slots := paths.env("SLOTS")):
         flags[flags.index("-np") + 1] = slots
-    return [llama or os.environ.get("LE_LLAMA_SERVER") or os.environ.get("LLAMA_SERVER")
+    return [llama or paths.env("LLAMA_SERVER") or os.environ.get("LLAMA_SERVER")
             or str(home / "llama.cpp/build/bin/llama-server"),
-            "-m", model or os.environ.get("LE_MODEL") or _env("MODEL", str(dflt_model)),
-            "-ngl", "99", *flags, "-fa", "on", "--jinja", *shlex.split(extra or _env("SERVER_ARGS")),
+            "-m", model or paths.env("MODEL", str(dflt_model)),
+            "-ngl", "99", *flags, "-fa", "on", "--jinja", *shlex.split(extra or paths.env("SERVER_ARGS")),
             "--host", "127.0.0.1", "--port", str(port)]
 
 
@@ -195,8 +191,8 @@ def _watchdog_running() -> bool:
 def _spawn_watchdog() -> None:
     if _watchdog_running():
         return
-    # cwd = the repo root, so `-m local_executor.server` imports wherever `le` was started from
-    p = subprocess.Popen([sys.executable, "-m", "local_executor.server", "--watchdog"], start_new_session=True,
+    # cwd = the repo root, so `-m adinverse_agent.server` imports wherever `adin` was started from
+    p = subprocess.Popen([sys.executable, "-m", "adinverse_agent.server", "--watchdog"], start_new_session=True,
                          cwd=Path(__file__).resolve().parents[1],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     _pidfile("watchdog.pid").write_text(str(p.pid))
@@ -209,7 +205,7 @@ def ensure_up(autostart: bool = True, timeout: int = 150) -> None:
         touch()
         _spawn_watchdog()
         return
-    if not autostart or os.environ.get("LE_AUTOSTART") == "0":
+    if not autostart or paths.env("AUTOSTART") == "0":
         raise ServerDown(f"model server not running at {client.URL} (autostart off)")
     with open(paths.home() / "start.lock", "w") as lk:  # one starter at a time
         fcntl.flock(lk, fcntl.LOCK_EX)
@@ -219,9 +215,9 @@ def ensure_up(autostart: bool = True, timeout: int = 150) -> None:
             return
         cmd = build_cmd(port=_port())
         if not os.access(cmd[0], os.X_OK):
-            raise ServerDown(f"llama-server not found: {cmd[0]} (set LE_LLAMA_SERVER)")
+            raise ServerDown(f"llama-server not found: {cmd[0]} (set ADIN_LLAMA_SERVER)")
         if not Path(cmd[cmd.index("-m") + 1]).is_file():
-            raise ServerDown(f"model not found: {cmd[cmd.index('-m') + 1]} (set LE_MODEL)")
+            raise ServerDown(f"model not found: {cmd[cmd.index('-m') + 1]} (set ADIN_MODEL)")
         log = paths.home() / "server.log"
         with open(log, "wb") as out:
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,

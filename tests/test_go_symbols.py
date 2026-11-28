@@ -4,7 +4,7 @@ import sys
 import tempfile
 import unittest
 
-from local_executor import go_symbols
+from adinverse_agent import go_symbols
 
 HELPERS = '''package notifications_test
 

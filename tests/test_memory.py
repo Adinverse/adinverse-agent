@@ -4,8 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from local_executor import memory
-from local_executor.context import estimate_tokens
+from adinverse_agent import memory
+from adinverse_agent.context import estimate_tokens
 
 
 def _git(repo, *args):
@@ -20,11 +20,11 @@ class MemoryTest(unittest.TestCase):
         self.repo = root / "repo"
         self.repo.mkdir()
         _git(self.repo, "init", "-q")
-        os.environ["LE_HOME"] = str(root / "home")
-        self.addCleanup(os.environ.pop, "LE_HOME", None)
+        os.environ["ADIN_HOME"] = str(root / "home")
+        self.addCleanup(os.environ.pop, "ADIN_HOME", None)
 
     def _notes(self):
-        return (self.repo / ".local-executor" / "notes.md").read_text().splitlines()
+        return (self.repo / ".adin" / "notes.md").read_text().splitlines()
 
     def test_append_caps_and_dedupes(self):
         memory.append_lessons(self.repo, [f"lesson {i}" for i in range(5)], "r1", "2026-11-28")
@@ -39,7 +39,7 @@ class MemoryTest(unittest.TestCase):
         memory.append_lessons(self.repo, ["a"], "r1", "d")
         memory.append_lessons(self.repo, ["b"], "r2", "d")
         text = (self.repo / ".git/info/exclude").read_text()
-        self.assertEqual(text.splitlines().count(".local-executor/"), 1)
+        self.assertEqual(text.splitlines().count(".adin/"), 1)
 
     def test_stale_lines_skipped(self):
         memory.append_lessons(self.repo, ["use pnpm instead of npm", "tests live in t/ folder"], "r1", "d")
@@ -49,7 +49,7 @@ class MemoryTest(unittest.TestCase):
         self.assertIn("tests live in t/ folder", notes)
 
     def test_notes_capped(self):
-        d = self.repo / ".local-executor"
+        d = self.repo / ".adin"
         d.mkdir()
         lines = [f"- lesson number {i:04d} " + "x" * 40 + " (r, d)" for i in range(400)]
         (d / "notes.md").write_text("\n".join(lines) + "\n")
@@ -65,7 +65,7 @@ class MemoryTest(unittest.TestCase):
         self.assertLessEqual(len(self._notes()[-1]), 330)
         self.assertIn("keep this older note", memory.load_notes(self.repo))
         # a pre-existing huge line (hand edited) also must not blank older notes
-        with (self.repo / ".local-executor/notes.md").open("a") as f:
+        with (self.repo / ".adin/notes.md").open("a") as f:
             f.write("- " + "y" * 20000 + " (r, d)\n")
         out = memory.load_notes(self.repo)
         self.assertLessEqual(estimate_tokens(out), 2000)

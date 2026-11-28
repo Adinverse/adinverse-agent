@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from . import client, memory, server
+from . import client, memory, paths, server
 from .client import BadOutput, RequestRejected, ServerDown, Usage
 from .context import Context, Step, estimate_tokens, repo_map
 from .digest import filter_noise
@@ -83,7 +83,7 @@ class RunResult:
 # ---------------------------------------------------------------- fake model for the CLI subprocess tests
 
 class ScriptedAsk:
-    """Stands in for client.ask_action when LE_FAKE_SCRIPT names a JSON list of answers. An entry may carry
+    """Stands in for client.ask_action when ADIN_FAKE_SCRIPT names a JSON list of answers. An entry may carry
     `"_sleep": seconds` (wait first) or be `{"_raise": "ServerDown" | "BadOutput" | "RequestRejected"}`.
     An exhausted script raises ServerDown."""
     ERRORS = {"ServerDown": lambda: ServerDown("fake script: server down"),
@@ -483,8 +483,8 @@ def _raise_interrupt(signum, frame):
 
 
 def run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWriter()) -> RunResult:
-    if ask is client.ask_action and os.environ.get("LE_FAKE_SCRIPT"):
-        ask = ScriptedAsk.from_file(os.environ["LE_FAKE_SCRIPT"])
+    if ask is client.ask_action and paths.env("FAKE_SCRIPT"):
+        ask = ScriptedAsk.from_file(paths.env("FAKE_SCRIPT"))
     old = _install_handlers(_raise_interrupt)
     interrupted = finished = False
     r = None

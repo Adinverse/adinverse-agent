@@ -4,7 +4,7 @@ import sys
 import tempfile
 import unittest
 
-from local_executor import testgen
+from adinverse_agent import testgen
 
 GO_ASSERT_FAIL = """--- FAIL: TestDiscount (0.00s)
     discount_test.go:12: Discount(100, 10) = 100, want 90

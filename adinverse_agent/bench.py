@@ -9,9 +9,9 @@ local tokens, seconds.
   bench.py                                   # all tasks, 3 repeats, 4 in parallel
   bench.py --only gw-fixture-tab-indent --repeat 5
   bench.py --sampling '{"repeat_penalty": 1.1}' --name rp1.1
-  LOCAL_EXECUTOR_URL=http://127.0.0.1:8091/v1/chat/completions bench.py --name qwen
+  ADIN_URL=http://127.0.0.1:8091/v1/chat/completions bench.py --name qwen
 
-Results: one JSON per bench run under ~/.local/share/local-executor/bench/ (numbers only).
+Results: one JSON per bench run under ~/.local/share/adinverse-agent/bench/ (numbers only).
 """
 import argparse
 import json
@@ -24,9 +24,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
+from . import paths
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 BENCH = os.path.join(os.path.dirname(HERE), "bench")
-OUT_DIR = os.path.expanduser("~/.local/share/local-executor/bench")
 
 
 # ---------------------------------------------------------------- pure logic (tested)
@@ -77,18 +78,18 @@ def run_one(task, rep, work, env_extra, effort):
     shutil.copytree(os.path.join(BENCH, "fixtures", task["fixture"]), repo)
     sh("git init -q && git add -A && git -c user.email=b@b -c user.name=bench commit -qm fixture", repo)
     mfile = os.path.join(root, "metrics.jsonl")
-    env = dict(os.environ, LOCAL_EXECUTOR_METRICS=mfile, NO_COLOR="1", **env_extra)
+    env = dict(os.environ, ADIN_METRICS=mfile, NO_COLOR="1", **env_extra)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [os.path.dirname(HERE), env.get("PYTHONPATH")]))
     spec = os.path.join(root, "spec.md")
     with open(spec, "w") as fh:
         fh.write(task.get("task") or task.get("spec"))
     if task["tool"] == "task":
-        cmd = [sys.executable, "-m", "local_executor.task", spec, "--repo", repo, "--test", task["test"],
+        cmd = [sys.executable, "-m", "adinverse_agent.task", spec, "--repo", repo, "--test", task["test"],
                "--quiet", "--effort", effort, "--label", f"bench:{task['name']}"]
         for r in task["regions"]:
             cmd += ["--region", r]
     else:
-        cmd = [sys.executable, "-m", "local_executor.exec_edit", task["file"], spec, task["anchor"],
+        cmd = [sys.executable, "-m", "adinverse_agent.exec_edit", task["file"], spec, task["anchor"],
                "--before", str(task.get("before", 200)), "--quiet", "--label", f"bench:{task['name']}"]
     t0 = time.time()
     p = subprocess.run(cmd, cwd=repo, env=env, capture_output=True, text=True, timeout=1200)
@@ -111,15 +112,15 @@ def main(argv=None):
     ap.add_argument("--repeat", type=int, default=3)
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--effort", default="medium", help="task.py --effort")
-    ap.add_argument("--sampling", default="", help='JSON for LOCAL_EXECUTOR_SAMPLING, e.g. {"repeat_penalty":1.1}')
+    ap.add_argument("--sampling", default="", help='JSON for ADIN_SAMPLING, e.g. {"repeat_penalty":1.1}')
     ap.add_argument("--name", default="baseline", help="label for this bench run")
     ap.add_argument("--keep", action="store_true", help="keep the work dir (logs, diffs)")
     a = ap.parse_args(argv)
 
     with open(os.path.join(BENCH, "tasks.json")) as fh:
         tasks = [t for t in json.load(fh) if not a.only or t["name"] in a.only]
-    env_extra = {"LOCAL_EXECUTOR_SAMPLING": a.sampling} if a.sampling else {}
-    work = tempfile.mkdtemp(prefix="le-bench-")
+    env_extra = {"ADIN_SAMPLING": a.sampling} if a.sampling else {}
+    work = tempfile.mkdtemp(prefix="adin-bench-")
     jobs = [(t, rep) for rep in range(a.repeat) for t in tasks]
     t0 = time.time()
     with ThreadPoolExecutor(max(1, a.jobs)) as ex:
@@ -127,13 +128,14 @@ def main(argv=None):
     wall = time.time() - t0
     s = summarize(runs)
     title = (f"bench '{a.name}' · {len(runs)} runs · {wall:.0f}s wall · sampling {a.sampling or 'default'} · "
-             f"effort {a.effort} · {os.environ.get('LOCAL_EXECUTOR_URL', 'default server')}")
+             f"effort {a.effort} · {paths.env('URL', 'default server')}")
     print(format_summary(s, title))
-    os.makedirs(OUT_DIR, exist_ok=True)
-    out = os.path.join(OUT_DIR, f"{datetime.now():%Y%m%d-%H%M%S}-{a.name}.json")
+    out_dir = str(paths.data_dir() / "bench")
+    os.makedirs(out_dir, exist_ok=True)
+    out = os.path.join(out_dir, f"{datetime.now():%Y%m%d-%H%M%S}-{a.name}.json")
     with open(out, "w") as fh:
         json.dump({"name": a.name, "sampling": a.sampling, "effort": a.effort, "wall": wall, "summary": s,
-                   "runs": runs, "url": os.environ.get("LOCAL_EXECUTOR_URL")}, fh, indent=1)
+                   "runs": runs, "url": paths.env("URL") or None}, fh, indent=1)
     print(f"results: {out}" + (f"\nwork dir: {work}" if a.keep else ""))
     if not a.keep:
         shutil.rmtree(work, ignore_errors=True)

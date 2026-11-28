@@ -5,7 +5,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
 
-from local_executor import client
+from adinverse_agent import client
 
 
 def serve(chunks, status=200):

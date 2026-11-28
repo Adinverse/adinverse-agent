@@ -6,9 +6,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-from local_executor import report
-from local_executor.agent import RunConfig, RunResult
-from local_executor.client import Usage
+from adinverse_agent import report
+from adinverse_agent.agent import RunConfig, RunResult
+from adinverse_agent.client import Usage
 
 
 def result(**kw) -> RunResult:
@@ -29,7 +29,7 @@ class ReportTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        p = mock.patch.dict(os.environ, {"LE_HOME": self.tmp.name})
+        p = mock.patch.dict(os.environ, {"ADIN_HOME": self.tmp.name})
         p.start()
         self.addCleanup(p.stop)
 

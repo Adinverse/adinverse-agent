@@ -6,7 +6,7 @@ import statistics
 import subprocess
 from pathlib import Path
 
-from . import agent, client, context, memory, metrics, server
+from . import agent, client, context, memory, metrics, paths, server
 
 KINDS = ("fix", "add-test", "rename", "i18n", "repeated-edit", "other")
 MIN_RUNS, DELEGATE_RATE, AVOID_RATE = 3, 0.6, 0.3
@@ -82,7 +82,7 @@ def status() -> dict:
         except (OSError, ValueError):
             pass
     return {"server": server_state, "gpu_lock_held": server._locked(), "queued": server.queued(),
-            "autostart": os.environ.get("LE_AUTOSTART") != "0"}
+            "autostart": paths.env("AUTOSTART") != "0"}
 
 
 def repo_root(path: Path | None = None) -> Path | None:

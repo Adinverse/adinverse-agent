@@ -3,7 +3,7 @@ import os
 import sys
 import unittest
 
-from local_executor import digest
+from adinverse_agent import digest
 
 GO = """=== RUN   TestRouter
 === RUN   TestRouter/cashier
