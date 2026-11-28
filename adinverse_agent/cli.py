@@ -179,7 +179,7 @@ def _config(a):
         if brief is not None:
             cfg.brief = brief
         if a.repo != ".":
-            cfg.repo = str(Path(a.repo).expanduser().resolve())
+            cfg.repo = cfg.cwd = str(Path(a.repo).expanduser().resolve())
         if a.file:
             cfg.hints = list(a.file)
         if a.protect:
@@ -194,7 +194,8 @@ def _config(a):
             return None, "give a goal, or --resume ID"
         if not a.check:
             return None, "--check COMMAND is required"
-        cfg = RunConfig(goal=a.goal, check=a.check, repo=str(Path(a.repo).expanduser().resolve()), brief=brief or "",
+        where = str(Path(a.repo).expanduser().resolve())
+        cfg = RunConfig(goal=a.goal, check=a.check, repo=where, cwd=where, brief=brief or "",
                         hints=list(a.file), protect=list(a.protect), steps=DEFAULT_STEPS if a.steps is None else a.steps,
                         timeout_s=DEFAULT_TIMEOUT_S if a.timeout is None else a.timeout, keep=bool(a.keep), label=a.label,
                         kind=a.kind or capabilities.guess_kind(a.goal))
@@ -221,9 +222,10 @@ def cmd_run(a) -> int:
     cfg, err = _config(a)
     if err:
         return _bad(err)
-    top = _toplevel(Path(cfg.repo))
+    top = _toplevel(Path(cfg.cwd or cfg.repo))
     if top is None:
-        return _bad(f"not a git repository: {cfg.repo}")
+        return _bad(f"not a git repository: {cfg.cwd or cfg.repo}")
+    cfg.cwd = cfg.cwd or cfg.repo  # the check runs where the caller is; the workspace is the whole git repo
     cfg.repo = str(top)
     run_id = cfg.run_id
     if not a.resume and not a.kind:

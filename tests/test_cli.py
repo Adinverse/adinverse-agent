@@ -70,6 +70,21 @@ class TestRun(CliCase):
         self.assertIn("step 1:", r.stderr)
         self.assertEqual((self.repo / "calc.py").read_text(), BROKEN.replace("-", "+"))
 
+    def test_monorepo_subdir_check_cwd_and_resume_keeps_it(self):
+        sub = self.repo / "pkg"
+        sub.mkdir()
+        (sub / "marker").write_text("m\n")
+        ask = {"action": "ask", "args": {"question": "which?"}, "note": ""}
+        r = self.adin("run", "x", "--check", "test -f marker", "--json", cwd=sub,
+                      env=self.script([READ, ask]))
+        data = json.loads(r.stdout)
+        self.assertEqual(data["outcome"], "ask", r.stderr)
+        saved = json.loads((self.home / "runs" / data["run_id"] / "run.json").read_text())
+        self.assertEqual(saved["config"]["repo"], str(self.repo.resolve()))
+        self.assertEqual(saved["config"]["cwd"], str(sub.resolve()))
+        events = [json.loads(l) for l in (self.home / "runs" / data["run_id"] / "events.jsonl").read_text().splitlines()]
+        self.assertTrue(next(e for e in events if e["type"] == "baseline")["green"])
+
     def test_json_flag(self):
         r = self.run_green("--json")
         data = json.loads(r.stdout)
@@ -152,7 +167,7 @@ class TestFixRound(CliCase):
     def test_repo_resolves_to_toplevel_from_subdir(self):
         sub = self.repo / "src"
         sub.mkdir()
-        r = self.adin("run", "x", "--check", CHECK_CMD, cwd=sub, env=self.script([EDIT, CHECK, DONE]))
+        r = self.adin("run", "x", "--check", "cd .. && " + CHECK_CMD, cwd=sub, env=self.script([EDIT, CHECK, DONE]))
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertEqual(self.last_row()["repo"], str(self.repo.resolve()))
         r = self.adin("run", "x", "--check", "true", "--repo", str(sub), env=self.script([CHECK, DONE]))

@@ -56,6 +56,7 @@ class RunConfig:
     answer: Optional[str] = None
     run_id: Optional[str] = None
     kind: Optional[str] = None
+    cwd: Optional[str] = None  # where the caller ran adin (inside repo): the check runs here, relative paths resolve here
 
 
 @dataclass
@@ -146,6 +147,17 @@ def _caller() -> str:
     return f"{comm} · {os.getcwd()}"
 
 
+def _inside(path: Path, repo: Path) -> Path:
+    """`path` when it is the repo or under it, else the repo root."""
+    return path if path == repo or repo in path.parents else repo
+
+
+def _repo_rel(hint: str, cwd: Path, repo: Path) -> str:
+    """A --file hint given relative to the caller's dir, as a repo-relative path (unchanged if outside)."""
+    full = Path(os.path.normpath(cwd / hint)) if not os.path.isabs(hint) else Path(os.path.normpath(hint))
+    return os.path.relpath(full, repo) if full == repo or repo in full.parents else hint
+
+
 def _tail(text: str, limit: int) -> str:
     return text if len(text) <= limit else "… (head cut)\n" + text[-limit:]
 
@@ -187,11 +199,14 @@ class _Run:
         self.t0 = now()
         self.deadline = self.t0 + cfg.timeout_s
         self.repo = Path(cfg.repo).resolve()
+        self.cwd = _inside(Path(cfg.cwd).resolve(), self.repo) if cfg.cwd else self.repo
         self.run_id = cfg.run_id or time.strftime("run-%Y%m%d-%H%M%S")
-        self.ws = Workspace(self.repo, protected_from_check(cfg.check, self.repo) | set(cfg.protect), [])
+        protect = {str(self.cwd / p) if not os.path.isabs(p) else p for p in cfg.protect}
+        self.ws = Workspace(self.repo, protected_from_check(cfg.check, self.repo, self.cwd) | protect, [])
         self.notes = memory.load_notes(self.repo)
-        examples = memory.similar_examples(self.repo, cfg.goal, cfg.hints)
-        self.ctx = Context(goal_block(cfg.goal, cfg.resume_log, cfg.answer), cfg.hints, repo_map(self.ws, cfg.goal),
+        hints = [_repo_rel(h, self.cwd, self.repo) for h in cfg.hints]
+        examples = memory.similar_examples(self.repo, cfg.goal, hints)
+        self.ctx = Context(goal_block(cfg.goal, cfg.resume_log, cfg.answer), hints, repo_map(self.ws, cfg.goal),
                            memory_block(self.notes, examples), brief=cfg.brief)
         self.outcome, self.model_summary, self.question, self.run_note, self.last_note = None, "", None, "", ""
         self.steps = self.checks = 0
@@ -210,7 +225,7 @@ class _Run:
         remaining = self.deadline - self.now()
         if remaining <= 0:
             return None
-        ok, out, secs = run_test(self.cfg.check, str(self.repo), remaining)
+        ok, out, secs = run_test(self.cfg.check, str(self.cwd), remaining)
         timed_out = not ok and out.startswith("test command timed out")
         score = failure_score(ok, out)
         digest = "" if timed_out else _tail(filter_noise(out), DIGEST_CHARS)
