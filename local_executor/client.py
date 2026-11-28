@@ -8,7 +8,7 @@ import os
 import time
 import urllib.error
 import urllib.request
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 DEFAULT_URL = "http://127.0.0.1:8090/v1/chat/completions"
 # LE_URL is the v2 name; LOCAL_EXECUTOR_URL is kept so ported v1 tools keep working.
@@ -108,7 +108,7 @@ class _NoView:
     def thinking_end(self): pass
 
 
-def _stream(system, user, schema, view, name, max_tokens, effort, temperature):
+def _stream(system, user, schema, view, name, max_tokens, effort, temperature, on_delta=None):
     """Stream one answer. Returns (content, usage dict or None, seconds). Raises ReasoningLoop on a loop;
     network errors propagate unchanged."""
     body = {
@@ -132,6 +132,8 @@ def _stream(system, user, schema, view, name, max_tokens, effort, temperature):
                 continue
             delta = chunk["choices"][0].get("delta", {})
             if delta.get("reasoning_content"):
+                if on_delta:
+                    on_delta(delta["reasoning_content"])
                 view.thinking(delta["reasoning_content"])
                 reasoning += delta["reasoning_content"]
                 if is_looping(reasoning):
@@ -140,6 +142,8 @@ def _stream(system, user, schema, view, name, max_tokens, effort, temperature):
                         view.meter.add(0, len(reasoning) // 4, time.time() - t0)  # estimate: stream was cut
                     raise ReasoningLoop(reasoning[-60:])
             if delta.get("content"):
+                if on_delta:
+                    on_delta(delta["content"])
                 content += delta["content"]
     view.thinking_end()
     return content, usage, time.time() - t0
@@ -156,12 +160,14 @@ def ask_json(system, user, schema, view, name="out", max_tokens=2000, effort="lo
     return json.loads(content), stats
 
 
-def ask_action(system: str, user: str, schema: dict, max_tokens: int = 4096, temperature: float = 0.0):
+def ask_action(system: str, user: str, schema: dict, max_tokens: int = 4096, temperature: float = 0.0,
+               on_delta: Callable[[str], None] | None = None):
     """One agent step: returns (parsed dict, Usage). A reasoning loop is cut and retried once, warmer.
+    `on_delta` gets each streamed content or reasoning delta (for live watching).
     Raises ServerDown (unreachable / died mid-stream) or BadOutput (not JSON, or looped twice)."""
     for attempt, temp in enumerate((temperature, max(temperature, 0.3))):
         try:
-            content, usage, dt = _stream(system, user, schema, _NoView(), "action", max_tokens, "low", temp)
+            content, usage, dt = _stream(system, user, schema, _NoView(), "action", max_tokens, "low", temp, on_delta)
         except ReasoningLoop as e:
             if attempt:
                 raise BadOutput(f"reasoning looped twice: {e}") from e

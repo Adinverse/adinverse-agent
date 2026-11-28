@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -268,14 +269,34 @@ def restore(repo: str, snap: dict):
 
 
 def run_test(cmd: str, repo: str, timeout: int):
+    """Run the check under `bash -o pipefail`. On timeout the whole process group is killed (a test runner's
+    children too), so a hung check never outlives its time cap."""
     t0 = time.time()
+    # pipefail: `go test … | grep -v noise` must still fail when go test fails.
+    p = subprocess.Popen(["bash", "-o", "pipefail", "-c", cmd], cwd=repo, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
     try:
-        # pipefail: `go test … | grep -v noise` must still fail when go test fails.
-        p = subprocess.run(["bash", "-o", "pipefail", "-c", cmd], cwd=repo, capture_output=True, text=True,
-                           timeout=timeout)
-        return p.returncode == 0, p.stdout + p.stderr, time.time() - t0
+        out, err = p.communicate(timeout=timeout)
+        return p.returncode == 0, out + err, time.time() - t0
     except subprocess.TimeoutExpired:
+        _kill_group(p)
         return False, f"test command timed out after {timeout}s", time.time() - t0
+    except BaseException:  # KeyboardInterrupt / SIGTERM mid-check: never leave the check running
+        _kill_group(p)
+        raise
+
+
+def _kill_group(p: subprocess.Popen) -> None:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        p.communicate(timeout=2)  # drain; a child that left the group may still hold the pipes
+    except subprocess.TimeoutExpired:
+        for f in (p.stdout, p.stderr):
+            f.close()
+        p.wait()
 
 
 class Subtask(NamedTuple):

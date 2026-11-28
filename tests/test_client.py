@@ -94,6 +94,15 @@ class ClientTest(unittest.TestCase):
             with self.assertRaises(client.BadOutput):
                 client.ask_action("s", "u", {})
 
+    def test_on_delta_gets_each_streamed_delta(self):
+        chunks = [{"choices": [{"delta": {"reasoning_content": "hmm "}}]},
+                  delta('{"action":"check",'), delta('"args":{}}')]
+        seen = []
+        with self.run_with(chunks):
+            action, _ = client.ask_action("s", "u", {}, on_delta=seen.append)
+        self.assertEqual(action, {"action": "check", "args": {}})
+        self.assertEqual(seen, ["hmm ", '{"action":"check",', '"args":{}}'])
+
     def test_health_true(self):
         with self.run_with([]):
             self.assertTrue(client.health())

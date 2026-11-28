@@ -1,0 +1,531 @@
+"""The `le run` loop: the local model explores, edits and runs the check until green; red restores every file.
+
+Every exit path (green, red, ask, server down, step/time limit, SIGTERM/SIGINT, a crash) goes through one
+`finally` that restores the touched files (unless green or --keep) before anything else happens.
+"""
+import difflib
+import json
+import math
+import os
+import re
+import signal
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+from . import client, memory, server
+from .client import BadOutput, RequestRejected, ServerDown, Usage
+from .context import Context, Step, estimate_tokens, repo_map
+from .digest import filter_noise
+from .events import NullWriter
+from .prompts import ACTION_SCHEMA, ACTIONS, goal_block, memory_block, system_prompt
+from .task import failure_score, run_test
+from .tools import Denied, EditRejected, RestoreIncomplete, Unavailable, Workspace, is_test_path, protected_from_check
+
+CTX_TOKENS = 49152
+MAX_TOKENS = 4096
+DISTIL_MAX_TOKENS = 1024
+REJECT_SHRINK = 0.75
+SAME_FAILURE_LIMIT = 3
+DIGEST_CHARS = 3000
+DETAIL_CHARS = 2000
+STREAM_BATCH_S = 0.2
+EXPLORE = {"list", "grep", "read", "symbols"}
+REQUIRED = {"grep": ("pattern",), "read": ("path",), "symbols": ("query",), "edit": ("path", "old_str", "new_str"),
+            "create": ("path", "content"), "ask": ("question",)}
+EXIT = {"green": 0, "red": 1, "server_down": 2, "ask": 3}
+
+__all__ = ["ACTION_SCHEMA", "RunConfig", "RunResult", "ScriptedAsk", "run"]
+
+
+@dataclass
+class RunConfig:
+    goal: str
+    check: str
+    repo: str
+    brief: str = ""
+    hints: List[str] = field(default_factory=list)
+    protect: List[str] = field(default_factory=list)
+    steps: int = 30
+    timeout_s: int = 1200
+    keep: bool = False
+    label: Optional[str] = None
+    resume_log: Optional[List[str]] = None
+    answer: Optional[str] = None
+    run_id: Optional[str] = None
+    kind: Optional[str] = None
+
+
+@dataclass
+class RunResult:
+    outcome: str
+    exit_code: int
+    steps: int
+    checks: int
+    seconds: float
+    usage: Usage
+    files: List[Tuple[str, int, int, bool]]
+    check_summary: str
+    model_summary: str
+    question: Optional[str]
+    log: List[str]
+    diff: str
+    test_edits: List[str]
+    keep_green: bool
+    brief_tokens: int
+    brief_cut: bool
+    unrestored: List[str] = field(default_factory=list)  # paths restore could not put back (RestoreIncomplete)
+
+
+# ---------------------------------------------------------------- fake model for the CLI subprocess tests
+
+class ScriptedAsk:
+    """Stands in for client.ask_action when LE_FAKE_SCRIPT names a JSON list of answers. An entry may carry
+    `"_sleep": seconds` (wait first) or be `{"_raise": "ServerDown" | "BadOutput" | "RequestRejected"}`.
+    An exhausted script raises ServerDown."""
+    ERRORS = {"ServerDown": lambda: ServerDown("fake script: server down"),
+              "BadOutput": lambda: BadOutput("fake script: bad output"),
+              "RequestRejected": lambda: RequestRejected(400, "fake script: request rejected")}
+
+    def __init__(self, entries: list):
+        self.entries = list(entries)
+
+    @classmethod
+    def from_file(cls, path: str) -> "ScriptedAsk":
+        return cls(json.loads(Path(path).read_text()))
+
+    def __call__(self, system, user, schema, max_tokens=MAX_TOKENS, temperature=0.0, on_delta=None):
+        if not self.entries:
+            raise ServerDown("fake script exhausted")
+        entry = dict(self.entries.pop(0))
+        if entry.get("_sleep"):
+            time.sleep(float(entry.pop("_sleep")))
+        if "_raise" in entry:
+            raise self.ERRORS[entry["_raise"]]()
+        if on_delta:
+            on_delta(json.dumps(entry))
+        return entry, Usage(0, 0, 0.0)
+
+
+# ---------------------------------------------------------------- helpers
+
+def _file_diff(key: str, before: Optional[str], after: str) -> str:
+    lines = difflib.unified_diff((before or "").splitlines(keepends=True), after.splitlines(keepends=True),
+                                 f"a/{key}" if before is not None else "/dev/null", f"b/{key}")
+    return "".join(ln if ln.endswith("\n") else ln + "\n" for ln in lines)
+
+
+def _diff_stats(diff: str) -> List[Tuple[str, int, int, bool]]:
+    files, cur = [], None
+    for ln in diff.splitlines():
+        if ln.startswith("--- "):
+            cur = [None, 0, 0, ln[4:] == "/dev/null"]
+        elif ln.startswith("+++ ") and cur is not None:
+            cur[0] = ln[4:].removeprefix("b/")
+            files.append(cur)
+        elif cur is not None and cur[0] and ln.startswith("+"):
+            cur[1] += 1
+        elif cur is not None and cur[0] and ln.startswith("-"):
+            cur[2] += 1
+    return [tuple(f) for f in files]
+
+
+def _signature(digest: str) -> str:
+    """Check output with timings blanked, so the 'same failure' rule ignores `0.12s`-style noise."""
+    return re.sub(r"\d+(\.\d+)?\s*(ms|s)\b", "#", digest)
+
+
+def _caller() -> str:
+    try:
+        comm = Path(f"/proc/{os.getppid()}/comm").read_text().strip()
+    except OSError:
+        comm = "?"
+    return f"{comm} · {os.getcwd()}"
+
+
+def _tail(text: str, limit: int) -> str:
+    return text if len(text) <= limit else "… (head cut)\n" + text[-limit:]
+
+
+class _Deltas:
+    """Batches streamed model output into `stream` events about every 0.2 s (same thread)."""
+
+    def __init__(self, events):
+        self.events, self.buf, self.last, self.n = events, "", time.monotonic(), 0
+
+    def __call__(self, text: str) -> None:
+        self.buf += text
+        if time.monotonic() - self.last >= STREAM_BATCH_S:
+            self.flush()
+
+    def flush(self) -> None:
+        if self.buf:
+            self.events.emit("stream", n=self.n, text=self.buf)
+        self.buf, self.last = "", time.monotonic()
+
+
+# ---------------------------------------------------------------- the loop
+
+class _Run:
+    def __init__(self, cfg: RunConfig, ask, now, events):
+        self.cfg, self.ask, self.now, self.events = cfg, ask, now, events
+        self.t0 = now()
+        self.deadline = self.t0 + cfg.timeout_s
+        self.repo = Path(cfg.repo).resolve()
+        self.run_id = cfg.run_id or time.strftime("run-%Y%m%d-%H%M%S")
+        self.ws = Workspace(self.repo, protected_from_check(cfg.check, self.repo) | set(cfg.protect), [])
+        self.notes = memory.load_notes(self.repo)
+        examples = memory.similar_examples(self.repo, cfg.goal, cfg.hints)
+        self.ctx = Context(goal_block(cfg.goal, cfg.resume_log, cfg.answer), cfg.hints, repo_map(self.ws, cfg.goal),
+                           memory_block(self.notes, examples), brief=cfg.brief)
+        self.outcome, self.model_summary, self.question, self.run_note, self.last_note = None, "", None, "", ""
+        self.steps = self.checks = 0
+        self.usage = Usage(0, 0, 0.0)
+        self.keep_green = False
+        self.last_green = self.edited_since_check = self.explored = False
+        self.best_score, self.checkpoint = math.inf, self.ws.checkpoint()
+        self.last_check, self.same_sig, self.same_count = "", None, 0
+        self.deltas = _Deltas(events)
+        self.signalled = False
+        self.system = ""
+
+    # ---- check ---------------------------------------------------------------------------------------------
+
+    def _run_check(self):
+        remaining = self.deadline - self.now()
+        if remaining <= 0:
+            return None
+        ok, out, secs = run_test(self.cfg.check, str(self.repo), remaining)
+        timed_out = not ok and out.startswith("test command timed out")
+        score = failure_score(ok, out)
+        digest = "" if timed_out else _tail(filter_noise(out), DIGEST_CHARS)
+        if ok:
+            head = "green"
+        elif timed_out:
+            head = f"check timed out after {remaining:.0f}s (killed)"
+        elif score == math.inf:
+            head = "red: build/compile error (no failing tests parsed)"
+        else:
+            head = f"red: {int(score)} failed"
+        return ok, score, digest, head, secs
+
+    def _summary(self, head: str, digest: str, green: bool) -> str:
+        if green:
+            return head
+        lines = [ln for ln in digest.splitlines() if ln.strip()][-10:]
+        return "\n".join([head] + lines) if lines and lines[0] != head else head
+
+    def baseline(self):
+        res = self._run_check()
+        if res is None:
+            return
+        ok, score, digest, head, secs = res
+        self.events.emit("baseline", green=ok, failures=None if score == math.inf else int(score), digest=digest,
+                         seconds=round(secs, 2))
+        self.keep_green = self.last_green = ok
+        self.best_score, self.checkpoint = score, self.ws.checkpoint()
+        self.last_check = self._summary(head, digest, ok)
+
+    def do_check(self, n: int) -> Tuple[str, bool, str]:
+        res = self._run_check()
+        if res is None:
+            return "no time left for a check", False, "check skipped: out of time"
+        ok, score, digest, head, secs = res
+        self.checks += 1
+        self.events.emit("check", n=n, green=ok, failures=None if score == math.inf else int(score), digest=digest,
+                         seconds=round(secs, 2))
+        self.last_check = self._summary(head, digest, ok)
+        text, compact = f"{head}\n{digest}".rstrip(), f"check {head}"
+        if score <= self.best_score:
+            self.best_score, self.checkpoint = score, self.ws.checkpoint()
+            self.last_green, self.edited_since_check = ok, False
+        else:
+            try:
+                self.ws.rollback(self.checkpoint)
+                reason = f"worse than the best so far ({self._score(score)} vs {self._score(self.best_score)})"
+            except RestoreIncomplete as e:
+                reason = f"worse than the best so far; could not roll back {', '.join(e.paths)}"
+            self.events.emit("rollback", n=n, reason=reason, paths=self.ws.touched())
+            text += (f"\n\nThis check is {reason}: your edits since the best check were rolled back. The files are "
+                     "as they were at that check; re-read before editing.")
+            compact += " (rolled back)"
+            self.last_green, self.edited_since_check = self.best_score == 0, False
+        if not ok:
+            sig = _signature(digest)
+            self.same_count = self.same_count + 1 if sig == self.same_sig else 1
+            self.same_sig = sig
+            if self.same_count >= SAME_FAILURE_LIMIT:
+                self.outcome, self.run_note = "red", f"gave up: the same failure on {SAME_FAILURE_LIMIT} checks in a row"
+        else:
+            self.same_sig, self.same_count = None, 0
+        return text, ok, compact
+
+    @staticmethod
+    def _score(s) -> str:
+        return "build error" if s == math.inf else f"{int(s)} failed"
+
+    # ---- one action ----------------------------------------------------------------------------------------
+
+    def _edit_event(self, n, path, before):
+        key = self.ws._rel(self.ws.resolve(path))
+        after = (self.repo / key).read_text(errors="replace")
+        self.events.emit("edit", n=n, path=key, diff=_file_diff(key, before, after))
+        self.edited_since_check = True
+        return key, after
+
+    def _before(self, path):
+        try:
+            p = self.ws.resolve(path)
+        except Denied:
+            return None
+        return p.read_text(errors="replace") if p.is_file() else None
+
+    def dispatch(self, n: int, action: str, args: dict) -> Tuple[str, bool, str]:
+        ws = self.ws
+        missing = [k for k in REQUIRED.get(action, ()) if not isinstance(args.get(k), str)]
+        if missing:
+            return f"bad args: {action} needs {', '.join(repr(k) for k in missing)} (strings)", False, \
+                f"{action} bad args"
+        if action == "list":
+            path = str(args.get("path", "."))
+            return ws.list(path, int(args.get("depth", 2))), True, f"list {path}"
+        if action == "grep":
+            out = ws.grep(args["pattern"], str(args.get("path", ".")), args.get("glob") or None)
+            hits = 0 if out.startswith(("no matches", "grep error")) else len(out.splitlines())
+            return out, True, f"grep {args['pattern']!r} → {hits} hits"
+        if action == "read":
+            start, end = int(args.get("start", 1)), args.get("end")
+            end = int(end) if end is not None else None
+            return ws.read(args["path"], start, end), True, f"read {args['path']}:{start}-{end if end else 'end'}"
+        if action == "symbols":
+            try:
+                return ws.symbols(args["query"]), True, f"symbols {args['query']!r}"
+            except Unavailable as e:
+                return f"{e}; use grep", False, "symbols unavailable"
+        if action in ("edit", "create"):
+            path = args["path"]
+            before = self._before(path)
+            try:
+                msg = ws.edit(path, args["old_str"], args["new_str"]) if action == "edit" else \
+                    ws.create(path, args["content"])
+            except EditRejected as e:
+                return f"rejected: {e.reason}. File left untouched.", False, f"{action} rejected {path}: {e.reason[:80]}"
+            key, after = self._edit_event(n, path, before)
+            return msg + self._fresh_view(key, after, args.get("new_str", args.get("content", ""))), True, \
+                f"{action} ok {key}"
+        if action == "check":
+            return self.do_check(n)
+        if action == "done":
+            if self.last_green and not self.edited_since_check and (not self.keep_green or ws.diff()):
+                self.outcome, self.model_summary = "green", str(args.get("summary", ""))
+                return "accepted", True, "done"
+            if self.keep_green and not ws.diff():
+                why = "rejected: the check was already green at the start; make the change the goal asks for, " \
+                      "then check, then done"
+            else:
+                why = "rejected: run check first; done is accepted only after a green check after your last edit"
+            return why, False, "done rejected"
+        if action == "ask":
+            if not self.explored:
+                return "rejected: explore first (grep/read the relevant code); ask only if the goal is still " \
+                       "ambiguous", False, "ask refused (explore first)"
+            self.outcome, self.question = "ask", args["question"]
+            self.events.emit("ask", n=n, question=self.question)
+            return "question sent to the caller", True, f"ask: {self.question[:80]}"
+        return f"unknown action {action!r}; use one of: {', '.join(ACTIONS)}", False, f"unknown action {action!r}"
+
+    def _fresh_view(self, key: str, after: str, new: str) -> str:
+        idx = after.find(new) if new else -1
+        if idx < 0:
+            return ""
+        first = after[:idx].count("\n") + 1
+        last = first + new.count("\n")
+        return f"\nnow {key}:\n" + self.ws.read(key, max(1, first - 3), last + 3, cap=60)
+
+    # ---- the step loop -------------------------------------------------------------------------------------
+
+    def ask_model(self, n: int):
+        """One action from the model, with one retry on bad JSON. Returns (action, usage, ctx_tokens) or a
+        failure string. ServerDown propagates."""
+        for attempt in (0, 1):
+            prompt = self.ctx.render()
+            ctx_tokens = estimate_tokens(self.system + prompt)
+            self.deltas.n = n
+            try:
+                action, usage = self.ask(self.system, prompt, ACTION_SCHEMA, max_tokens=MAX_TOKENS,
+                                         on_delta=self.deltas)
+                return action, usage, ctx_tokens
+            except RequestRejected as e:
+                self.ctx.budget = int(self.ctx.budget * REJECT_SHRINK)
+                return f"the server rejected the request ({e.status}); the prompt is now shorter"
+            except BadOutput as e:
+                if attempt:
+                    return f"your reply was not valid JSON ({str(e)[:120]}); reply with one JSON action object"
+            finally:
+                self.deltas.flush()
+
+    def loop(self):
+        while self.outcome is None:
+            if self.now() >= self.deadline:
+                self.outcome = "red"
+                self.run_note = f"run timed out after {self.cfg.timeout_s}s (--timeout)"
+                break
+            if self.steps >= self.cfg.steps:
+                self.outcome, self.run_note = "red", f"step limit reached ({self.cfg.steps} steps)"
+                break
+            n = self.steps + 1
+            try:
+                server.touch()
+            except OSError:
+                pass
+            self.events.emit("thinking", n=n)
+            try:
+                got = self.ask_model(n)
+            except ServerDown as e:
+                self.outcome, self.run_note = "server_down", f"model server down: {str(e)[:200]}"
+                break
+            self.steps = n
+            if isinstance(got, str):
+                self.ctx.add(Step(n, "invalid", {}, got, f"failed step: {got[:60]}"))
+                self.events.emit("result", n=n, action="invalid", ok=False, summary=got, detail="")
+                continue
+            reply, usage, ctx_tokens = got
+            self.usage = Usage(*(a + b for a, b in zip(self.usage, usage)))
+            action = reply.get("action") if isinstance(reply.get("action"), str) else str(reply.get("action"))
+            args = reply.get("args") if isinstance(reply.get("args"), dict) else {}
+            note = str(reply.get("note", ""))[:200]
+            if note:
+                self.last_note = note
+            self.events.emit("action", n=n, action=action, args=args, note=note, prompt_tokens=usage.prompt_tokens,
+                             completion_tokens=usage.completion_tokens, ctx_tokens=ctx_tokens,
+                             seconds=round(usage.seconds, 2))
+            try:
+                result, ok, compact = self.dispatch(n, action, args)
+            except Denied as e:
+                result, ok, compact = str(e), False, f"{action} denied"
+            except (TypeError, ValueError) as e:
+                result, ok, compact = f"bad args for {action}: {e}", False, f"{action} bad args"
+            if ok and action in EXPLORE:
+                self.explored = True
+            self.ctx.add(Step(n, action, args, result, compact))
+            self.events.emit("result", n=n, action=action, ok=ok, summary=compact, detail=result[:DETAIL_CHARS])
+
+    # ---- the end -------------------------------------------------------------------------------------------
+
+    def settle(self, restore: bool):
+        """Diff and file stats first, then restore unless green or kept. Never raises on a partial restore."""
+        self.diff = self.ws.diff()
+        self.files = _diff_stats(self.diff)
+        self.test_edits = [k for k in self.ws.touched() if is_test_path(k)]
+        self.unrestored = []
+        if restore:
+            try:
+                self.ws.restore()
+            except RestoreIncomplete as e:
+                self.unrestored = e.paths
+
+    def distil(self, log: List[str]) -> int:
+        """One extra model call for lessons; any failure is swallowed (never changes the outcome)."""
+        try:
+            system, user, schema = memory.distil_prompt(self.cfg.goal, log, self.outcome, self.notes)
+            ans, usage = self.ask(system, user, schema, max_tokens=DISTIL_MAX_TOKENS)
+            self.usage = Usage(*(a + b for a, b in zip(self.usage, usage)))
+            lessons = [str(x) for x in (ans.get("lessons") or [])][:memory.MAX_LESSONS]
+            before = len(memory._live_lines(self.repo))
+            memory.append_lessons(self.repo, lessons, self.run_id, time.strftime("%Y-%m-%d"))
+            added = len(memory._live_lines(self.repo)) - before  # before mark_stale, which drops live lines
+            for s in ans.get("stale") or []:
+                memory.mark_stale(self.repo, str(s))
+            return added
+        except Exception:  # noqa: BLE001 — lessons are a bonus, never a failure
+            return 0
+
+
+def _install_handlers(handler):
+    """Point SIGTERM/SIGINT at `handler`; returns the previous handlers (None off the main thread)."""
+    if threading.current_thread() is not threading.main_thread():
+        return None
+    old = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+    for s in old:
+        signal.signal(s, handler)
+    return old
+
+
+def _raise_interrupt(signum, frame):
+    raise KeyboardInterrupt(f"signal {signum}")
+
+
+def run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWriter()) -> RunResult:
+    if ask is client.ask_action and os.environ.get("LE_FAKE_SCRIPT"):
+        ask = ScriptedAsk.from_file(os.environ["LE_FAKE_SCRIPT"])
+    old = _install_handlers(_raise_interrupt)
+    interrupted = finished = False
+    r = None
+    try:
+        try:
+            r = _Run(cfg, ask, now, events)
+            r.system = system_prompt(cfg.check, sorted(r.ws.protected), (r.repo / ".codegraph").is_dir(), False)
+            events.emit("run_start", goal=cfg.goal, check=cfg.check, repo=str(r.repo), hints=cfg.hints,
+                        kind=cfg.kind, caller=_caller(), run_id=r.run_id, label=cfg.label)
+            r.baseline()
+            r.system = system_prompt(cfg.check, sorted(r.ws.protected), (r.repo / ".codegraph").is_dir(),
+                                     r.keep_green)
+            r.ctx.budget = CTX_TOKENS - MAX_TOKENS - estimate_tokens(r.system) - 256
+            r.loop()
+            finished = True
+        except KeyboardInterrupt:
+            interrupted = True
+        finally:
+            # From here on a signal only sets a flag: a second Ctrl-C must not cut the restore short.
+            if old is not None and r is not None:
+                _install_handlers(lambda s, f: setattr(r, "signalled", True))
+            if r is not None:
+                r.settle(restore=interrupted or not finished or (r.outcome != "green" and not cfg.keep))
+                if not finished and not interrupted:  # a crash: the files are back; say so, then propagate
+                    events.emit("run_end", outcome="error", exit_code=1, steps=r.steps, checks=r.checks,
+                                seconds=round(now() - r.t0, 2), local_tokens=sum(r.usage[:2]), lessons=0,
+                                example_saved=False, unrestored=r.unrestored)
+        if r is None:  # interrupted before anything was touched
+            raise KeyboardInterrupt("le run interrupted before it started")
+        interrupted = interrupted or r.signalled
+        log = list(cfg.resume_log or []) + [s.compact for s in r.ctx.steps]
+        example_saved, lessons = False, 0
+        if not interrupted and r.outcome == "green":
+            try:
+                memory.save_example(r.repo, cfg.goal, [f for f, *_ in r.files], r.diff)
+                example_saved = True
+            except OSError:
+                pass
+        if not interrupted and r.outcome in ("green", "red"):
+            if old is not None:
+                _install_handlers(_raise_interrupt)
+            try:
+                lessons = r.distil(log)
+            except KeyboardInterrupt:
+                interrupted = True
+            if old is not None:
+                _install_handlers(lambda s, f: setattr(r, "signalled", True))
+        outcome = "interrupted" if interrupted else r.outcome
+        exit_code = 130 if interrupted else EXIT[r.outcome]
+        seconds = round(now() - r.t0, 2)
+        events.emit("run_end", outcome=outcome, exit_code=exit_code, steps=r.steps, checks=r.checks, seconds=seconds,
+                    local_tokens=sum(r.usage[:2]), lessons=lessons, example_saved=example_saved,
+                    unrestored=r.unrestored)
+    finally:
+        if old is not None:
+            for s, h in old.items():
+                signal.signal(s, h)
+    if interrupted:
+        raise KeyboardInterrupt("le run interrupted; touched files restored")
+    check_summary = r.last_check
+    if r.run_note:
+        check_summary = f"{r.run_note}; last check: {r.last_check}" if r.last_check else r.run_note
+    if r.unrestored:
+        log.append(f"could not restore: {', '.join(r.unrestored)}")
+    return RunResult(outcome=r.outcome, exit_code=exit_code, steps=r.steps, checks=r.checks, seconds=seconds,
+                     usage=r.usage, files=r.files, check_summary=check_summary,
+                     model_summary=r.model_summary or r.last_note, question=r.question, log=log,
+                     diff=r.diff, test_edits=r.test_edits, keep_green=r.keep_green, brief_tokens=r.ctx.brief_tokens,
+                     brief_cut=r.ctx.brief_cut, unrestored=r.unrestored)

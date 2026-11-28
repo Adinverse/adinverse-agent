@@ -6,6 +6,7 @@ import io
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 from local_executor import task
@@ -193,6 +194,19 @@ class RunTestTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("timed out", out)
 
+    def test_timeout_kills_the_whole_process_group(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            t0 = time.monotonic()
+            ok, out, _ = task.run_test("sleep 30 & echo $! > pid; wait", d, 1)
+            self.assertFalse(ok)
+            self.assertIn("timed out", out)
+            self.assertLess(time.monotonic() - t0, 4)
+            pid = int(open(os.path.join(d, "pid")).read())
+            time.sleep(0.2)
+            with self.assertRaises(ProcessLookupError):  # the background child died with the group
+                os.kill(pid, 0)
 
 if __name__ == "__main__":
     unittest.main()
