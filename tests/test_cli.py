@@ -130,6 +130,107 @@ class TestRun(CliCase):
         self.assertNotIn("Traceback", err)
 
 
+class TestFixRound(CliCase):
+    def last_row(self):
+        return metrics.load(str(self.home / "metrics.jsonl"))[-1]
+
+    def test_repo_resolves_to_toplevel_from_subdir(self):
+        sub = self.repo / "src"
+        sub.mkdir()
+        r = self.adin("run", "x", "--check", CHECK_CMD, cwd=sub, env=self.script([EDIT, CHECK, DONE]))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.last_row()["repo"], str(self.repo.resolve()))
+        r = self.adin("run", "x", "--check", "true", "--repo", str(sub), env=self.script([CHECK, DONE]))
+        self.assertEqual(self.last_row()["repo"], str(self.repo.resolve()))
+
+    def test_queue_notice_and_queue_s(self):
+        holder = subprocess.Popen(
+            [sys.executable, "-c", "import time\nfrom local_executor import server\n"
+             "with server.gpu_lock(5):\n print('held', flush=True); time.sleep(1.5)"],
+            stdout=subprocess.PIPE, text=True, env=self.env, cwd=ROOT)
+        self.addCleanup(lambda: (holder.kill(), holder.wait(), holder.stdout.close()))
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        r = self.adin("run", "x", "--check", CHECK_CMD, "--wait", "20s", env=self.script([EDIT, CHECK, DONE]))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stderr, r"queued behind \d+ run\(s\), waiting up to 20s")
+        self.assertGreater(self.last_row()["queue_s"], 0.5)
+
+    def test_no_queue_notice_when_free(self):
+        r = self.run_green()
+        self.assertNotIn("queued", r.stderr)
+
+    def test_busy_writes_row(self):
+        holder = subprocess.Popen(
+            [sys.executable, "-c", "import time\nfrom local_executor import server\n"
+             "with server.gpu_lock(5):\n print('held', flush=True); time.sleep(20)"],
+            stdout=subprocess.PIPE, text=True, env=self.env, cwd=ROOT)
+        self.addCleanup(lambda: (holder.kill(), holder.wait(), holder.stdout.close()))
+        holder.stdout.readline()
+        r = self.adin("run", "x", "--check", CHECK_CMD, "--wait", "1s", "--label", "L", env=self.script([EDIT]))
+        self.assertEqual(r.returncode, 5)
+        row = self.last_row()
+        self.assertEqual((row["outcome"], row["run_outcome"], row["label"]), ("failed", "busy", "L"))
+        self.assertGreaterEqual(row["queue_s"], 0.9)
+        self.assertIn(row["run_id"], r.stdout)
+
+    def test_server_down_writes_row(self):
+        env = {**self.env, "LE_URL": "http://127.0.0.1:9/v1/chat/completions"}
+        self.adin("run", "x", "--check", CHECK_CMD, env=env)
+        self.assertEqual(self.last_row()["run_outcome"], "server_down")
+
+    def test_interrupt_writes_row_and_prints_id(self):
+        env = self.script([EDIT, {"action": "read", "args": {"path": "calc.py"}, "note": "z", "_sleep": 30}])
+        p = subprocess.Popen([sys.executable, ADIN, "run", "fix", "--check", CHECK_CMD], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=env, cwd=self.repo)
+        while (self.repo / "calc.py").read_text() == BROKEN:
+            time.sleep(0.05)
+        time.sleep(0.3)
+        p.send_signal(signal.SIGTERM)
+        out, err = p.communicate(timeout=30)
+        row = self.last_row()
+        self.assertEqual((row["outcome"], row["run_outcome"]), ("failed", "interrupted"))
+        self.assertIn(row["run_id"], out)
+        self.assertIn("restored", out)
+
+    def test_interrupt_in_lock_wait_says_nothing_changed(self):
+        holder = subprocess.Popen(
+            [sys.executable, "-c", "import time\nfrom local_executor import server\n"
+             "with server.gpu_lock(5):\n print('held', flush=True); time.sleep(20)"],
+            stdout=subprocess.PIPE, text=True, env=self.env, cwd=ROOT)
+        self.addCleanup(lambda: (holder.kill(), holder.wait(), holder.stdout.close()))
+        holder.stdout.readline()
+        p = subprocess.Popen([sys.executable, ADIN, "run", "x", "--check", CHECK_CMD, "--wait", "30s"],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.script([EDIT]),
+                             cwd=self.repo)
+        time.sleep(1.5)
+        p.send_signal(signal.SIGTERM)
+        out, err = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 130, err)
+        self.assertNotIn("restored", out)
+        self.assertIn("nothing was changed", out)
+
+    def test_crash_is_one_line_report(self):
+        env = {**self.script([EDIT]), "LE_HOME": str(self.home)}
+        # a script entry with an unknown action type crashes nothing; force a crash via a bad script file
+        f = Path(self.tmp.name) / "bad.json"
+        f.write_text("{not json")
+        env["LE_FAKE_SCRIPT"] = str(f)
+        r = self.adin("run", "x", "--check", CHECK_CMD, env=env)
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(r.stdout.startswith("⏺ adin: ERROR"), r.stdout)
+        self.assertIn("do the task yourself", r.stdout)
+        self.assertEqual(len(r.stdout.strip().splitlines()), 1)
+        self.assertIn("Traceback", r.stderr)
+        self.assertEqual(self.last_row()["run_outcome"], "error")
+
+    def test_bad_numbers_and_resume_flags(self):
+        for args in (["--steps", "0"], ["--steps", "-3"], ["--timeout", "0s"], ["--answer", "x"],
+                     ["--resume", "20200101-000000-abcd"]):
+            r = self.adin("run", "x", "--check", "true", *args)
+            self.assertEqual(r.returncode, 4, args)
+            self.assertEqual(len(r.stderr.strip().splitlines()), 1, (args, r.stderr))
+
+
 class TestResume(CliCase):
     def ask_run(self):
         r = self.adin("run", "fix total", "--check", CHECK_CMD, env=self.script([READ, {"action": "ask", "args": {
@@ -179,10 +280,12 @@ class TestOther(CliCase):
         m = metrics.Meter()
         m.add(1, 1, 0.1)
         metrics.record("run", "run", "green", m, label="lab", path=str(self.home / "metrics.jsonl"),
-                       extra={"run_id": "x", "repo": "r"})
-        r = self.adin("stats", "--since", "7d", "--label", "lab")
+                       extra={"run_id": "20261128-101010-abcd", "repo": "r"})
+        root = Path(self.tmp.name) / "projects"
+        root.mkdir()
+        r = self.adin("stats", "--since", "7d", "--label", "lab", env={**self.env, "LE_CLAUDE_PROJECTS": str(root)})
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("lab | 1 | 100%", r.stdout)
+        self.assertIn("lab | 1 | 100% | n/a | n/a", r.stdout)
 
     def test_triage_preset_from_any_cwd(self):
         r = self.adin("triage", "--preset", "bukumed", "--repo", str(self.repo), cwd=self.plain)

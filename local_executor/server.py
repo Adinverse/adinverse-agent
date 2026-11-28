@@ -125,7 +125,7 @@ def queued() -> int:
 
 
 @contextlib.contextmanager
-def gpu_lock(wait_s: int):
+def gpu_lock(wait_s: int, on_wait=None):
     """Exclusive flock on gpu.lock. Raises Busy after wait_s. Waiters are listed in gpu.queue meanwhile.
     Releasing counts as use (last_used is refreshed)."""
     fd = os.open(paths.home() / "gpu.lock", os.O_CREAT | os.O_RDWR, 0o644)
@@ -137,6 +137,8 @@ def gpu_lock(wait_s: int):
                 break
             except BlockingIOError:
                 if not queued_up:
+                    if on_wait:
+                        on_wait()  # called once, only when the lock really is taken
                     _enqueue(pid)
                     queued_up = True
                 if time.monotonic() >= deadline:

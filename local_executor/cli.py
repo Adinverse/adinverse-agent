@@ -6,6 +6,8 @@ import re
 import signal
 import subprocess
 import sys
+import time
+import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -106,13 +108,17 @@ class _Progress:
             _say(f"{CMD}: {line}")
 
 
-def _is_git_repo(repo: Path) -> bool:
+def _toplevel(repo: Path):
+    """The git root containing `repo`, or None when it is not inside a work tree."""
+    if not repo.is_dir():
+        return None
     try:
-        r = subprocess.run(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"], capture_output=True,
+        r = subprocess.run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"], capture_output=True,
                            text=True, timeout=20)
     except (OSError, subprocess.SubprocessError):
-        return False
-    return r.returncode == 0 and r.stdout.strip() == "true"
+        return None
+    top = r.stdout.strip()
+    return Path(top) if r.returncode == 0 and top else None
 
 
 def _bad(msg: str) -> int:
@@ -132,6 +138,13 @@ def _simple_result(outcome: str, code: int, note: str) -> RunResult:
 
 def _config(a):
     """Build the RunConfig from the flags (or the saved run); returns (cfg, error_message)."""
+    for name, val in (("--steps", a.steps), ("--timeout", a.timeout)):
+        if val is not None and val <= 0:
+            return None, f"{name} must be greater than 0"
+    if a.answer is not None and not a.resume:
+        return None, "--answer only makes sense with --resume ID"
+    if a.resume and a.answer is None:
+        return None, "--resume needs --answer TEXT"
     brief = a.brief
     if brief and brief.startswith("@"):
         try:
@@ -163,59 +176,90 @@ def _config(a):
         if not a.check:
             return None, "--check COMMAND is required"
         cfg = RunConfig(goal=a.goal, check=a.check, repo=str(Path(a.repo).expanduser().resolve()), brief=brief or "",
-                        hints=list(a.file), protect=list(a.protect), steps=a.steps or DEFAULT_STEPS,
-                        timeout_s=a.timeout or DEFAULT_TIMEOUT_S, keep=bool(a.keep), label=a.label)
+                        hints=list(a.file), protect=list(a.protect), steps=DEFAULT_STEPS if a.steps is None else a.steps,
+                        timeout_s=DEFAULT_TIMEOUT_S if a.timeout is None else a.timeout, keep=bool(a.keep), label=a.label)
     cfg.run_id = report.new_run_id()  # always fresh: a resumed run never overwrites its source
     return cfg, None
 
 
-def _metrics(cfg: RunConfig, run_id: str, res: RunResult) -> None:
-    meter = metrics.Meter()
-    meter.add(res.usage[0], res.usage[1], res.usage[2])
-    metrics.record("run", "resume" if cfg.resume_log else "run", METRIC_OUTCOME.get(res.outcome, "failed"), meter,
-                   label=cfg.label,
-                   extra={"run_id": run_id, "steps": res.steps, "checks": res.checks, "repo": cfg.repo,
-                          "kind": cfg.kind, "run_outcome": res.outcome})
+def _metrics(cfg: RunConfig, run_id: str, outcome: str, run_outcome: str, queue_s: float = 0.0,
+             res: RunResult = None) -> None:
+    """One best-effort metrics row; never raises."""
+    try:
+        meter = metrics.Meter()
+        if res is not None:
+            meter.add(res.usage[0], res.usage[1], res.usage[2])
+        metrics.record("run", "resume" if cfg.resume_log else "run", outcome, meter, label=cfg.label,
+                       extra={"run_id": run_id, "steps": res.steps if res else 0, "checks": res.checks if res else 0,
+                              "repo": cfg.repo, "kind": cfg.kind, "run_outcome": run_outcome,
+                              "queue_s": round(queue_s, 2)})
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def cmd_run(a) -> int:
     cfg, err = _config(a)
     if err:
         return _bad(err)
-    repo = Path(cfg.repo)
-    if not repo.is_dir() or not _is_git_repo(repo):
-        return _bad(f"not a git repository: {repo}")
+    top = _toplevel(Path(cfg.repo))
+    if top is None:
+        return _bad(f"not a git repository: {cfg.repo}")
+    cfg.repo = str(top)
     run_id = cfg.run_id
     wait = a.wait if a.wait is not None else DEFAULT_WAIT_S
     fake = bool(os.environ.get("LE_FAKE_SCRIPT"))
+    state = {"queue_s": 0.0, "started": False}
+    t_lock = time.monotonic()
+
+    def waiting():
+        _say(f"{CMD}: queued behind {server.queued()} run(s), waiting up to {wait}s")
+
     try:
         try:
-            with server.gpu_lock(wait):
+            with server.gpu_lock(wait, on_wait=waiting):
+                state["queue_s"] = time.monotonic() - t_lock
                 if not fake:
                     server.ensure_up()
+                state["started"] = True
                 res = agent.run(cfg, events=_Progress(run_id))
         except server.Busy:
+            state["queue_s"] = time.monotonic() - t_lock
             msg = f"GPU busy for {wait}s; do the task yourself or retry later"
+            _metrics(cfg, run_id, "failed", "busy", state["queue_s"])
             print(json.dumps({"run_id": run_id, "outcome": "busy", "exit_code": 5, "message": msg}) if a.json
-                  else f"{CMD}: GPU BUSY — {msg}")
+                  else f"{CMD}: GPU BUSY — {msg} (run {run_id})")
             return 5
         except ServerDown as e:
             res = _simple_result("server_down", 2, f"{e}; do the task yourself")
             res.check_summary = "not run — the local model server is down: do the task yourself"
+            _metrics(cfg, run_id, "failed", "server_down", state["queue_s"])
             _print_result(a, run_id, res)
             return 2
     except KeyboardInterrupt as e:
-        msg = f"{CMD}: INTERRUPTED — {e}" if str(e) else f"{CMD}: INTERRUPTED — touched files restored"
+        if state["started"] and "before it started" not in str(e):
+            what = "touched files restored"
+        else:
+            what = "nothing was changed"
+        q = state["queue_s"] if state["started"] else time.monotonic() - t_lock
+        _metrics(cfg, run_id, "failed", "interrupted", q)
+        msg = f"{CMD}: INTERRUPTED — {what} (run {run_id})"
         if a.json:
-            print(json.dumps({"run_id": run_id, "outcome": "interrupted", "exit_code": 130, "message": str(e)}))
+            print(json.dumps({"run_id": run_id, "outcome": "interrupted", "exit_code": 130, "message": msg}))
         else:
             print(msg)
         return 130
+    except Exception as e:  # noqa: BLE001 — a crash is a one-line report, not a traceback on stdout
+        traceback.print_exc(file=sys.stderr)
+        _metrics(cfg, run_id, "failed", "error", state["queue_s"])
+        line = f"{CMD}: ERROR {type(e).__name__}: {str(e)[:150]} — do the task yourself (run {run_id})"
+        print(json.dumps({"run_id": run_id, "outcome": "error", "exit_code": 1, "message": line}) if a.json
+              else "⏺ " + line)
+        return 1
     try:
         report.save_run(run_id, cfg, res)
     except OSError as e:
         _say(f"{CMD}: could not save run: {e}")
-    _metrics(cfg, run_id, res)
+    _metrics(cfg, run_id, METRIC_OUTCOME.get(res.outcome, "failed"), res.outcome, state["queue_s"], res)
     _print_result(a, run_id, res)
     return res.exit_code
 
@@ -230,7 +274,8 @@ def cmd_stats(a) -> int:
         return 0
     rows = metrics.filter_rows(metrics.load(path), since, a.label)
     from . import claude_tokens
-    print(metrics.format_stats(metrics.stats_rows(rows, claude_tokens.DEFAULT_PROJECTS_ROOT)))
+    root = os.environ.get("LE_CLAUDE_PROJECTS") or claude_tokens.DEFAULT_PROJECTS_ROOT
+    print(metrics.format_stats(metrics.stats_rows(rows, root)))
     return 0
 
 

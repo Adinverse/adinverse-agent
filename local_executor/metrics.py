@@ -151,7 +151,7 @@ def stats_rows(rows, sessions_root=None):
                 if c["turns_before_call"] is not None:
                     turns.append(c["turns_before_call"] + c["turns_after_report"])
         out.append({"key": key, "runs": len(rs), "green": len(green), "green_rate": len(green) / len(rs),
-                    "retries": sum(r.get("retries") or 0 for r in rs),
+                    "retries": sum(r.get("retries") or 0 for r in rs) if any("retries" in r for r in rs) else None,
                     "median_turns": statistics.median(turns) if turns else None})
     return out
 
@@ -160,7 +160,7 @@ def format_stats(stats):
     lines = ["label/repo | runs | green rate | retries | median Claude turns per green run"]
     for s in stats:
         t = "n/a" if s["median_turns"] is None else f"{s['median_turns']:g}"
-        lines.append(f"{s['key']} | {s['runs']} | {s['green_rate']:.0%} | {s['retries']} | {t}")
+        lines.append(f"{s['key']} | {s['runs']} | {s['green_rate']:.0%} | {'n/a' if s['retries'] is None else s['retries']} | {t}")
     return "\n".join(lines)
 
 
