@@ -37,6 +37,10 @@ file cache; another process already used ~1.6 GB of VRAM, peak 15545 of 16303 Mi
 | ts-i18n (move a string to `locales/en.json`, `node --test`) | 2/2 | 7, 7 | 1, 1 | 6970, 6970 | 21.8, 21.4 |
 | py-rename (`calc_tax` to `compute_tax`, 3 files) | 2/2 | 11, 11 | 1, 1 | 11995, 11995 | 30.3, 27.9 |
 
+These three tasks are easy: every run was green on its first check, so these numbers do not show the model's
+limits yet. Verify also requires the test files to be unchanged (py-rename: only the rename), so tests cannot be
+weakened to pass.
+
 Identical token counts across repeats: decoding is deterministic at temperature 0. The VRAM peak leaves under
 1 GB of headroom, so the other 1.6 GB consumer matters.
 
