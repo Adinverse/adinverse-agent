@@ -26,7 +26,7 @@ from .task import failure_score, run_test
 from .tools import (CHANGED_OUTSIDE, Denied, EditRejected, RestoreIncomplete, Unavailable, Workspace, is_test_path,
                     protected_from_check)
 
-CTX_TOKENS = 49152
+CTX_TOKENS = paths.DEFAULT_CTX  # the default; a run uses paths.ctx_tokens() (ADIN_CTX)
 MAX_TOKENS = 4096
 DISTIL_MAX_TOKENS = 1024
 PLAN_MAX_TOKENS = 2048  # per planning step, reasoning included: a looping think is cut here, not at 4096
@@ -122,6 +122,14 @@ class ScriptedAsk:
 
 
 # ---------------------------------------------------------------- helpers
+
+def _tps(usage: Usage) -> Optional[float]:
+    """Decode speed of the latest model call: llama-server's own timing, else completion tokens over wall time."""
+    t = client.LAST_TIMINGS.get("predicted_per_second")
+    if isinstance(t, (int, float)) and t > 0:
+        return round(float(t), 1)
+    return round(usage.completion_tokens / usage.seconds, 1) if usage.seconds > 0 and usage.completion_tokens else None
+
 
 def _file_diff(key: str, before: Optional[str], after: str) -> str:
     lines = difflib.unified_diff((before or "").splitlines(keepends=True), after.splitlines(keepends=True),
@@ -391,6 +399,7 @@ class _Run:
             prompt = self.ctx.render()
             ctx_tokens = estimate_tokens(self.system + prompt)
             self.deltas.n = n
+            client.LAST_TIMINGS.clear()
             try:
                 action, usage = self.ask(self.system, prompt, ACTION_SCHEMA, max_tokens=MAX_TOKENS,
                                          on_delta=self.deltas)
@@ -443,7 +452,7 @@ class _Run:
                 self.last_note = note
             self.events.emit("action", n=n, action=action, args=args, note=note, prompt_tokens=usage.prompt_tokens,
                              completion_tokens=usage.completion_tokens, ctx_tokens=ctx_tokens,
-                             seconds=round(usage.seconds, 2))
+                             seconds=round(usage.seconds, 2), tps=_tps(usage))
             try:
                 result, ok, compact = self.dispatch(n, action, args)
             except Denied as e:
@@ -464,7 +473,7 @@ class _Run:
         cfg = self.cfg
         system = plan_system_prompt(cfg.check, (self.repo / ".codegraph").is_dir(), cfg.plan_steps)
         pctx = Context(self.ctx.goal, self.ctx.hints, self.ctx.repo_map, self.ctx.memory, brief=cfg.brief,
-                       budget=CTX_TOKENS - PLAN_MAX_TOKENS - estimate_tokens(system) - 256)
+                       budget=paths.ctx_tokens() - PLAN_MAX_TOKENS - estimate_tokens(system) - 256)
         self.events.emit("stage", stage="plan", steps=cfg.plan_steps)
         plan, files = None, []
         while self.plan_steps < cfg.plan_steps and self.now() < self.deadline:
@@ -475,6 +484,7 @@ class _Run:
                 pass
             self.events.emit("thinking", n=n)
             self.deltas.n = n
+            client.LAST_TIMINGS.clear()
             try:
                 reply, usage = self.ask(system, pctx.render(), PLAN_SCHEMA, max_tokens=PLAN_MAX_TOKENS,
                                         on_delta=self.deltas, thinking=True)
@@ -494,7 +504,7 @@ class _Run:
             args = reply.get("args") if isinstance(reply.get("args"), dict) else {}
             self.events.emit("action", n=n, action=action, args=args, note=str(reply.get("note", ""))[:200],
                              prompt_tokens=usage.prompt_tokens, completion_tokens=usage.completion_tokens,
-                             seconds=round(usage.seconds, 2))
+                             seconds=round(usage.seconds, 2), tps=_tps(usage))
             if action == "plan":
                 text = str(args.get("plan", "")).strip()
                 if text:
@@ -593,13 +603,13 @@ def run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWr
         try:
             r = _Run(cfg, ask, now, events)
             r.system = system_prompt(cfg.check, sorted(r.ws.protected), (r.repo / ".codegraph").is_dir(), False)
-            events.emit("run_start", goal=cfg.goal, check=cfg.check, repo=str(r.repo), hints=cfg.hints,
+            events.emit("run_start", ctx=paths.ctx_tokens(), goal=cfg.goal, check=cfg.check, repo=str(r.repo), hints=cfg.hints,
                         kind=cfg.kind, caller=_caller(), run_id=r.run_id, label=cfg.label, pid=os.getpid(),
                         steps=cfg.steps)
             r.baseline()
             r.system = system_prompt(cfg.check, sorted(r.ws.protected), (r.repo / ".codegraph").is_dir(),
                                      r.keep_green)
-            r.ctx.budget = CTX_TOKENS - MAX_TOKENS - estimate_tokens(r.system) - 256
+            r.ctx.budget = paths.ctx_tokens() - MAX_TOKENS - estimate_tokens(r.system) - 256
             if cfg.plan:
                 try:
                     r.plan_stage()

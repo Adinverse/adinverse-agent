@@ -33,6 +33,9 @@ class RequestRejected(BadOutput):
         self.status, self.body = status, body
 
 
+LAST_TIMINGS: dict = {}  # llama-server `timings` of the latest streamed answer (predicted_per_second = decode speed)
+
+
 class Usage(NamedTuple):
     prompt_tokens: int
     completion_tokens: int
@@ -123,6 +126,7 @@ def _stream(system, user, schema, view, name, max_tokens, effort, temperature, o
     }
     req = urllib.request.Request(URL, json.dumps(body).encode(), {"Content-Type": "application/json"})
     content, reasoning, usage, t0 = "", "", None, time.time()
+    LAST_TIMINGS.clear()
     view.thinking_start()
     with urllib.request.urlopen(req, timeout=300) as resp:
         for raw in resp:
@@ -131,6 +135,8 @@ def _stream(system, user, schema, view, name, max_tokens, effort, temperature, o
                 continue
             chunk = json.loads(line[6:])
             usage = chunk.get("usage") or usage
+            if isinstance(chunk.get("timings"), dict):
+                LAST_TIMINGS.update(chunk["timings"])
             if not chunk.get("choices"):
                 continue
             delta = chunk["choices"][0].get("delta", {})

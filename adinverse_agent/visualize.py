@@ -196,7 +196,9 @@ def status_line(state: dict, color: bool) -> str:
     if state.get("step") is not None:
         parts.append(f"step {state['step']}" + (f"/{state['steps']}" if state.get("steps") else ""))
     if state.get("ctx") is not None:
-        parts.append(f"ctx {_k(state['ctx'])}/{_k(CTX_BUDGET)}")
+        parts.append(f"ctx {_k(state['ctx'])}/{_k(state.get('ctx_max') or CTX_BUDGET)}")
+    if state.get("tps"):
+        parts.append(f"{state['tps']:.0f} tok/s")
     if state.get("elapsed") is not None:
         parts.append(f"{int(state['elapsed'])}s")
     parts.append(f"queue {state.get('queue', 0)}")
@@ -249,9 +251,10 @@ class _Screen:
         t = ev.get("type")
         if t == "run_start":
             self.t0 = ev.get("ts") or time.time()
-            self.state.update(steps=ev.get("steps"), step=None, ctx=None)
+            self.state.update(steps=ev.get("steps"), step=None, ctx=None, ctx_max=ev.get("ctx"))
         elif t == "action":
-            self.state.update(step=ev.get("n"), ctx=ev.get("ctx_tokens", self.state.get("ctx")))
+            self.state.update(step=ev.get("n"), ctx=ev.get("ctx_tokens", self.state.get("ctx")),
+                              tps=ev.get("tps") or self.state.get("tps"))
         elif t == "run_end":
             self.t0 = None
         self._clear()

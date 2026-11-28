@@ -58,7 +58,7 @@ def track_record(rows: list[dict]) -> dict[str, dict]:
 
 def limits() -> dict:
     from . import cli
-    return {"context": f"{agent.CTX_TOKENS // 1024}k context", "steps": f"{cli.DEFAULT_STEPS} steps",
+    return {"context": f"{paths.ctx_tokens() // 1024}k context", "steps": f"{cli.DEFAULT_STEPS} steps",
             "time": f"{cli.DEFAULT_TIMEOUT_S // 60} min", "concurrency": "1 task at a time",
             "brief": f"brief ≤ {context.BRIEF_LIMIT // 1000}k tokens"}
 

@@ -112,6 +112,17 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(res.model_summary, "fixed total")
         self.assertFalse(res.keep_green)
 
+    def test_action_event_carries_tok_per_s(self):
+        rec = Recorder()
+        agent.run(self.cfg(), ask=Fake([GREEN_EDIT, CHECK, DONE]), events=rec)
+        acts = [d for t, d in rec.events if t == "action"]
+        self.assertEqual(acts[0]["tps"], 100.0)  # fake: 10 completion tokens in 0.1 s, no server timings
+
+    def test_tps_prefers_server_timings(self):
+        with mock.patch.dict(agent.client.LAST_TIMINGS, {"predicted_per_second": 31.46}):
+            self.assertEqual(agent._tps(Usage(1, 10, 1.0)), 31.5)
+        self.assertIsNone(agent._tps(Usage(1, 0, 0.0)))
+
     def test_done_rejected_without_green_check(self):
         fake = Fake([DONE, GREEN_EDIT, CHECK, DONE])
         res = agent.run(self.cfg(), ask=fake)
