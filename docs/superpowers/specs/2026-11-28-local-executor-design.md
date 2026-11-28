@@ -99,6 +99,7 @@ le digest --cmd "<cmd>" [--repo DIR]    # ported
 le explore "<question>" --repo DIR      # ported
 le server start|stop|status
 le stats [--since 7d]                   # local tokens, outcomes, per label
+le capabilities [--json]                # what it can do, measured track record, status (for the calling AI)
 ```
 
 `--repo` defaults to the git root of the current directory. Exit codes: 0 green, 1 gave up red (files
@@ -153,6 +154,22 @@ save the user's tokens; the user calls it directly only sometimes. So:
   `le install-instructions` into each agent's user-level instruction file: the Claude skill
   (`~/.claude-company/skills/local-executor/SKILL.md`) plus a short block appended to `~/.codex/AGENTS.md`
   and `~/.gemini/GEMINI.md` when those dirs exist (marked block, replaced on reinstall, never duplicated).
+- **Self-description: `le capabilities`** (user's request, 2026-11-28). The tool tells the calling AI what it
+  can and cannot do, so the caller does not rely on a stale instruction file. Output is short (≤ 30 lines,
+  `--json` too):
+  - **can / cannot**: the fixed list (verifiable, local, mechanical tasks; no design, no shell beyond the check,
+    no secrets, no network), the actions the model has, and the limits (48k context, 30 steps, 20 min, 1 at a
+    time);
+  - **measured track record** from `metrics.jsonl`, by task kind (`fix`, `add-test`, `rename`, `i18n`,
+    `repeated-edit`, from `--kind` or guessed from the goal): green rate, median steps and minutes, plus a hint
+    such as "rename: 9/10 green, delegate" or "add-test: 2/6 green, write it yourself". With fewer than 3 runs
+    of a kind it says "no data yet";
+  - **status now**: server up/down/starting, whether the GPU is free, queue length, and autostart on/off;
+  - **this repo** (when run inside one): whether notes exist and how many, how many examples, CodeGraph
+    yes/no.
+
+  The agent instructions tell the caller to run `le capabilities` once per session before its first
+  delegation, and again after a red run.
 - **Server on demand** (Claude's call): `le run` starts the server itself when it is down, and it stops itself
   after 10 idle minutes (user's choice), so no agent has to ask the user to start it and the GPU is freed when unused. If the
   GPU has no room (e.g. a game is running), the start fails fast and `le run` exits 2; the caller then does the
