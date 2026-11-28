@@ -5,8 +5,10 @@ first touch (bytes + mode, or "did not exist"), so `restore` puts the repo back 
 uncommitted work, and removes files and directories the model created.
 """
 import difflib
+import glob as globlib
 import os
 import shlex
+import shutil
 import subprocess
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -38,27 +40,62 @@ class Unavailable(Exception):
     pass
 
 
+class RestoreIncomplete(Exception):
+    """Raised by `restore`/`rollback` only after every other path was put back: `.errors` maps each repo-relative
+    path that could not be restored to the reason; those paths stay in `touched()` so a retry is possible."""
+
+    def __init__(self, errors: Dict[str, str]):
+        super().__init__("could not restore: " + ", ".join(f"{k} ({v})" for k, v in errors.items()))
+        self.errors = errors
+        self.paths = sorted(errors)
+
+
 def is_test_path(rel: str) -> bool:
     low = rel.lower()
     name = low.rsplit("/", 1)[-1]
     return "test" in name or "spec" in name or "__tests__/" in low or low.startswith("__tests__")
 
 
+# Tokens after these name a working directory, not test inputs: protecting `web` in `cd web && npm test` would make
+# the whole package read-only.
+_CWD_FLAGS = {"cd", "pushd", "-C", "--prefix", "--cwd", "--dir", "--rootdir", "--root", "--workdir"}
+
+
 def protected_from_check(check: str, repo: Path) -> set:
-    """Shell tokens of the check command (and `--opt=value` values) that are existing files in the repo."""
+    """Repo paths the check command reads, from its shell tokens (and `--opt=value` values): existing files,
+    directories (Workspace protects everything under them), glob matches (`**` included) and absolute paths inside
+    the repo (relativised). The repo root itself and working-directory arguments are never returned."""
     try:
         tokens = shlex.split(check)
     except ValueError:
         tokens = check.split()
     root = os.path.realpath(repo)
     out = set()
+
+    def add(path: str) -> None:
+        real = os.path.realpath(path)
+        if real.startswith(root + os.sep) and os.path.exists(real):
+            out.add(os.path.relpath(real, root))
+
+    skip = False
     for tok in tokens:
+        if skip:
+            skip = False
+            continue
+        if tok in _CWD_FLAGS:
+            skip = True
+            continue
+        if tok.split("=", 1)[0] in _CWD_FLAGS:
+            continue
         for cand in (tok, tok.split("=", 1)[1] if "=" in tok else None):
-            if not cand or os.path.isabs(cand):
+            if not cand:
                 continue
-            real = os.path.realpath(os.path.join(root, cand))
-            if real.startswith(root + os.sep) and os.path.isfile(real):
-                out.add(os.path.relpath(real, root))
+            full = cand if os.path.isabs(cand) else os.path.join(root, cand)
+            if any(c in cand for c in "*?["):
+                for hit in globlib.glob(full, recursive=True):
+                    add(hit)
+            else:
+                add(full)
     return out
 
 
@@ -72,7 +109,15 @@ def _write(path: Path, data: bytes, mode: Optional[int] = None) -> None:
 class Workspace:
     def __init__(self, repo: Path, protected: set, deny_extra: list):
         self.root = Path(os.path.realpath(repo))
-        self.protected = {os.path.normpath(p) for p in protected} | {DENY_FILE}
+        # Each entry is kept both as given (normalised) and as its realpath, so a protected symlink also protects
+        # its target; a directory protects everything under it.
+        self.protected = set()
+        for p in set(protected) | {DENY_FILE}:
+            lex = os.path.normpath(os.path.relpath(p, self.root) if os.path.isabs(p) else p)
+            real = os.path.realpath(self.root / lex)
+            for cand in (lex, os.path.relpath(real, self.root)):
+                if cand not in (".", "") and not cand.startswith(".."):
+                    self.protected.add(cand)
         self.deny = list(deny_extra)
         deny_file = self.root / DENY_FILE
         if deny_file.is_file():
@@ -89,7 +134,7 @@ class Workspace:
         if rel in ("", "."):
             return False
         parts = rel.split("/")
-        if ".git" in parts:
+        if ".git" in (p.lower() for p in parts):
             return True
         for part in parts:
             low = part.lower()
@@ -115,10 +160,13 @@ class Workspace:
             raise Denied(f"denied: {rel} (secret or excluded path)")
         return real
 
+    def _is_protected(self, rel: str) -> bool:
+        return any(rel == p or rel.startswith(p + "/") for p in self.protected)
+
     def _writable(self, rel: str) -> Tuple[Path, str]:
         path = self.resolve(rel)
         key = self._rel(path)
-        if key in self.protected or os.path.normpath(rel) in self.protected:
+        if self._is_protected(key) or self._is_protected(os.path.normpath(rel)):
             raise EditRejected(f"protected: {key} is read by the check (or --protect); change the code, not it")
         return path, key
 
@@ -273,26 +321,49 @@ class Workspace:
 
     def _put(self, key: str, snap: Snap) -> None:
         p = self.root / key
-        if snap is None:
-            if p.exists() or p.is_symlink():
+        if snap is None:  # the run created this path: whatever is there now goes
+            if p.is_symlink() or p.is_file():
                 p.unlink()
-        else:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            _write(p, *snap)
+            elif p.is_dir():
+                shutil.rmtree(p)
+            return
+        if p.is_symlink():  # never write through a link the check may have planted
+            p.unlink()
+        elif p.is_dir():
+            raise IsADirectoryError(f"{key} is now a directory")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        parent = os.path.realpath(p.parent)
+        if parent != str(self.root) and not parent.startswith(str(self.root) + os.sep):
+            raise PermissionError(f"{key}: parent now resolves outside the repo")
+        _write(p, *snap)
+
+    def _put_all(self, targets: Dict[str, Snap]) -> Dict[str, str]:
+        errors = {}
+        for key, snap in targets.items():
+            try:
+                self._put(key, snap)
+            except OSError as e:
+                errors[key] = f"{type(e).__name__}: {e}"
+        return errors
 
     def _rmdirs(self, keep: List[str]) -> None:
+        left = []
         for d in sorted((d for d in self._dirs if d not in keep), key=lambda d: d.count("/"), reverse=True):
             try:
                 (self.root / d).rmdir()
+            except FileNotFoundError:
+                pass
             except OSError:
-                pass  # not empty (something else wrote there) or already gone
-        self._dirs = [d for d in self._dirs if d in keep]
+                left.append(d)  # not empty (something else wrote there): keep it listed for a retry
+        self._dirs = [d for d in self._dirs if d in keep or d in left]
 
     def restore(self) -> None:
-        for key, snap in self._snaps.items():
-            self._put(key, snap)
+        """Put every touched path back; raise `RestoreIncomplete` at the end if some could not be."""
+        errors = self._put_all(dict(self._snaps))
         self._rmdirs([])
-        self._snaps.clear()
+        self._snaps = {k: v for k, v in self._snaps.items() if k in errors}
+        if errors:
+            raise RestoreIncomplete(errors)
 
     def checkpoint(self) -> dict:
         files = {}
@@ -302,9 +373,13 @@ class Workspace:
         return {"files": files, "dirs": list(self._dirs)}
 
     def rollback(self, cp: dict) -> None:
+        """Back to the checkpoint; files first touched after it go back to their snapshot (and leave `touched()`).
+        Raises `RestoreIncomplete` at the end if some paths could not be put back."""
+        targets = {k: cp["files"].get(k, snap) for k, snap in self._snaps.items()}
+        errors = self._put_all(targets)
         for key in list(self._snaps):
-            if key in cp["files"]:
-                self._put(key, cp["files"][key])
-            else:  # first touched after the checkpoint: its checkpoint state is the snapshot
-                self._put(key, self._snaps.pop(key))
+            if key not in cp["files"] and key not in errors:
+                del self._snaps[key]
         self._rmdirs(cp["dirs"])
+        if errors:
+            raise RestoreIncomplete(errors)

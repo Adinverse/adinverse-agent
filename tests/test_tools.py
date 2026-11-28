@@ -234,6 +234,141 @@ class SnapshotTest(RepoCase):
         self.assertEqual((self.repo / "a.py").read_text(), "def f():\n    return 1\n")
 
 
+class RestoreRobustTest(RepoCase):
+    """Review fix 1: one bad path must not abort the restore of the others."""
+
+    def test_restore_survives_created_file_replaced_by_dir(self):
+        self.write("z.py", "z = 1\n")
+        ws = self.ws()
+        ws.create("a/n.py", "n\n")
+        ws.edit("z.py", "z = 1", "z = 2")
+        (self.repo / "a/n.py").unlink()
+        self.write("a/n.py/inner.txt", "check output\n")  # the check turned the created file into a directory
+        ws.restore()
+        self.assertEqual((self.repo / "z.py").read_text(), "z = 1\n")
+        self.assertFalse((self.repo / "a").exists())
+        self.assertEqual(ws.touched(), [])
+
+    def test_restore_reports_unrestorable_and_continues(self):
+        self.write("y.py", "y = 1\n")
+        self.write("z.py", "z = 1\n")
+        ws = self.ws()
+        ws.edit("y.py", "y = 1", "y = 2")
+        ws.edit("z.py", "z = 1", "z = 2")
+        (self.repo / "y.py").unlink()
+        self.write("y.py/inner.txt", "x\n")  # an edited file became a directory: cannot be put back safely
+        with self.assertRaises(tools.RestoreIncomplete) as cm:
+            ws.restore()
+        self.assertEqual(cm.exception.paths, ["y.py"])
+        self.assertIn("y.py", str(cm.exception))
+        self.assertEqual((self.repo / "z.py").read_text(), "z = 1\n")
+        self.assertEqual(ws.touched(), ["y.py"])
+
+    def test_rollback_reports_unrestorable_and_continues(self):
+        self.write("y.py", "y = 1\n")
+        ws = self.ws()
+        ws.edit("y.py", "y = 1", "y = 2")
+        cp = ws.checkpoint()
+        ws.edit("a.py", "return 1", "return 2")
+        (self.repo / "y.py").unlink()
+        self.write("y.py/inner.txt", "x\n")
+        with self.assertRaises(tools.RestoreIncomplete) as cm:
+            ws.rollback(cp)
+        self.assertEqual(cm.exception.paths, ["y.py"])
+        self.assertEqual((self.repo / "a.py").read_text(), "def f():\n    return 1\n")
+
+    def test_restore_does_not_write_through_planted_symlink(self):
+        outside = self.root / "outside.txt"
+        outside.write_text("keep\n")
+        ws = self.ws()
+        ws.edit("a.py", "return 1", "return 2")
+        (self.repo / "a.py").unlink()
+        os.symlink(outside, self.repo / "a.py")
+        ws.restore()
+        self.assertEqual(outside.read_text(), "keep\n")
+        self.assertFalse((self.repo / "a.py").is_symlink())
+        self.assertEqual((self.repo / "a.py").read_text(), "def f():\n    return 1\n")
+
+    def test_edit_of_created_file_then_restore_removes_it(self):
+        ws = self.ws()
+        ws.create("c.py", "c = 1\n")
+        ws.edit("c.py", "c = 1", "c = 2")
+        ws.restore()
+        self.assertFalse((self.repo / "c.py").exists())
+
+
+class ProtectWideTest(RepoCase):
+    """Review fixes 2-4: the model must not be able to weaken what the check reads."""
+
+    def test_protected_dir_covers_files_under_it(self):
+        self.write("tests/fixtures/a.txt", "a\n")
+        ws = self.ws(protected={"tests/fixtures/"})
+        with self.assertRaises(EditRejected) as cm:
+            ws.edit("tests/fixtures/a.txt", "a", "b")
+        self.assertIn("protected", cm.exception.reason)
+        with self.assertRaises(EditRejected):
+            ws.create("tests/fixtures/sub/new.txt", "x\n")
+        ws.create("tests/fixtures_other.txt", "ok\n")  # prefix match is per path component
+
+    def test_protected_symlink_protects_target(self):
+        self.write("real.txt", "r\n")
+        os.symlink("real.txt", self.repo / "link.txt")
+        with self.assertRaises(EditRejected):
+            self.ws(protected={"link.txt"}).edit("real.txt", "r", "s")
+
+    def test_check_dir_token(self):
+        self.write("tests/test_a.py", "assert True\n")
+        prot = tools.protected_from_check("pytest tests/", self.repo)
+        self.assertEqual(prot, {"tests"})
+        with self.assertRaises(EditRejected):
+            self.ws(protected=prot).edit("tests/test_a.py", "True", "1")
+
+    def test_check_glob_token(self):
+        self.write("src/x/a.test.ts", "t\n")
+        self.write("src/x/a.ts", "c\n")
+        self.assertEqual(tools.protected_from_check("npx vitest run 'src/**/*.test.ts'", self.repo),
+                         {"src/x/a.test.ts"})
+
+    def test_check_absolute_and_quoted_tokens(self):
+        self.write("src/a.test.ts", "t\n")
+        self.write("tests/test a.py", "t\n")
+        self.assertEqual(tools.protected_from_check(f"npx vitest run {self.repo}/src/a.test.ts", self.repo),
+                         {"src/a.test.ts"})
+        self.assertEqual(tools.protected_from_check('pytest "tests/test a.py"', self.repo), {"tests/test a.py"})
+        self.assertEqual(tools.protected_from_check("cat /etc/passwd", self.repo), set())
+
+    def test_check_never_protects_root_or_cwd_args(self):
+        self.write("web/app.test.ts", "t\n")
+        self.assertEqual(tools.protected_from_check("pytest .", self.repo), set())
+        self.assertEqual(tools.protected_from_check("cd web && npm test", self.repo), set())
+        self.assertEqual(tools.protected_from_check("npm --prefix web test", self.repo), set())
+
+    def test_more_deny_cases(self):
+        self.write("src/.env/x", "S\n")
+        self.write(".ENV", "S\n")
+        ws = self.ws()
+        for rel in ["src/.env/x", ".ENV", ".GIT/config"]:
+            with self.subTest(rel=rel), self.assertRaises(Denied):
+                ws.read(rel)
+
+    def test_symlinked_parent_dir_outside_denied(self):
+        (self.root / "ext").mkdir()
+        (self.root / "ext/f.py").write_text("x\n")
+        os.symlink(self.root / "ext", self.repo / "out")
+        ws = self.ws()
+        with self.assertRaises(Denied):
+            ws.read("out/f.py")
+        with self.assertRaises(Denied):
+            ws.create("out/new.py", "x\n")
+        self.assertFalse((self.root / "ext/new.py").exists())
+
+    def test_grep_dash_pattern_is_not_an_option(self):
+        self.write("b.txt", "run with -v flag\nother line\n")
+        out = self.ws().grep("-v")
+        self.assertIn("b.txt:1:run with -v flag", out)
+        self.assertNotIn("other line", out)
+
+
 class ReadTest(RepoCase):
     def test_binary_and_huge_files(self):
         self.write("bin.dat", b"abc\x00def")
