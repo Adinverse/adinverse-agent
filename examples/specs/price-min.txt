@@ -1,0 +1,1 @@
+Replace `.min(0, 'Price must be at least 0')` with `.min(0, t('price_min', { value: 0 }))`. Keep indentation.
