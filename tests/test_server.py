@@ -138,9 +138,19 @@ class WatchdogProcessTest(HomeTestCase):
     def test_loop_stops_server_when_idle(self):
         (Path(self.tmp.name) / "server.pid").write_text(str(os.getpid()))
         (Path(self.tmp.name) / "last_used").write_text("1")
-        with mock.patch.object(server, "stop") as stop, mock.patch.object(server.time, "sleep"):
+        with mock.patch.object(server, "_stop_under_lock", return_value=True) as stop, \
+                mock.patch.object(server, "stop") as plain, mock.patch.object(server.time, "sleep"):
             self.assertEqual(server.watchdog_loop(), 0)
-        stop.assert_called_once()
+        stop.assert_called_once_with(15, 0)  # under the GPU lock, waiting for the process to go
+        plain.assert_not_called()
+
+    def test_loop_skips_the_tick_when_the_lock_is_taken(self):
+        (Path(self.tmp.name) / "server.pid").write_text(str(os.getpid()))
+        (Path(self.tmp.name) / "last_used").write_text("1")
+        with mock.patch.object(server, "_stop_under_lock", side_effect=[False, True]) as stop, \
+                mock.patch.object(server, "_locked", return_value=False), mock.patch.object(server.time, "sleep"):
+            self.assertEqual(server.watchdog_loop(), 0)
+        self.assertEqual(stop.call_count, 2)
 
     def test_ensure_up_healthy_respawns_watchdog(self):
         with mock.patch.object(client, "health", return_value=True), \
