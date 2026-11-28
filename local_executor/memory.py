@@ -49,8 +49,9 @@ def _read_lines(repo: Path) -> list[str]:
 
 
 def load_notes(repo: Path, cap_tokens: int = 2000) -> str:
-    """Non-stale notes, newest lines kept when over the token cap."""
-    lines = [ln for ln in _read_lines(repo) if ln.strip() and not ln.rstrip().endswith("(stale)")]
+    """Non-stale notes, newest lines kept when over the token cap. Each line is truncated (hand-edited
+    huge lines included), so one line can never push out the older notes."""
+    lines = [ln[:MAX_LINE_CHARS] for ln in _read_lines(repo) if ln.strip() and not ln.rstrip().endswith("(stale)")]
     kept, total = [], 0
     for ln in reversed(lines):
         cost = estimate_tokens(ln + "\n")
@@ -75,14 +76,48 @@ def _ensure_excluded(repo: Path) -> None:
         f.write(prefix + EXCLUDE_LINE + "\n")
 
 
+_SUFFIX = re.compile(r"\s*\([^()]*,[^()]*\)\s*$")
+MAX_LESSON_CHARS = 300
+MIN_STALE_CHARS = 12
+MAX_LINE_CHARS = MAX_LESSON_CHARS + 60  # lesson + bullet + (run_id, date)
+
+
+def _clean_lesson(raw: str) -> str:
+    t = " ".join(str(raw).split())
+    t = re.sub(r"^[-#*\s]+", "", t)
+    t = re.sub(r"\s*\(stale\)$", "", t)
+    return t[:MAX_LESSON_CHARS].strip()
+
+
+def _line_text(line: str) -> str:
+    """Lesson text of a notes line: no bullet, no (stale), no (run_id, date) suffix."""
+    t = re.sub(r"^[-\s]+", "", line.strip())
+    t = re.sub(r"\s*\(stale\)$", "", t)
+    return _SUFFIX.sub("", t).strip()
+
+
+def _norm(text: str) -> str:
+    return " ".join(text.lower().split())
+
+
+def _live_lines(repo: Path) -> list[str]:
+    return [ln for ln in _read_lines(repo) if ln.strip() and not ln.rstrip().endswith("(stale)")]
+
+
 def append_lessons(repo: Path, lessons: list[str], run_id: str, today: str) -> None:
-    """Append at most 3 new lessons as `- <lesson> (<run_id>, <date>)`; skips ones already present."""
-    existing = "\n".join(_read_lines(repo)).lower()
+    """Append at most 3 new lessons as `- <lesson> (<run_id>, <date>)`.
+
+    A lesson equal (normalised) to a non-stale line is skipped; one equal to a stale line is re-added
+    as a fresh line (the stale twin stays stale).
+    """
+    seen = {_norm(_line_text(ln)) for ln in _live_lines(repo)}
     new = []
     for raw in lessons:
-        lesson = " ".join(str(raw).split())
-        if not lesson or lesson.lower() in existing or any(lesson.lower() in n.lower() for n in new):
+        lesson = _clean_lesson(raw)
+        key = _norm(lesson)
+        if not lesson or key in seen:
             continue
+        seen.add(key)
         new.append(f"- {lesson} ({run_id}, {today})")
         if len(new) == MAX_LESSONS:
             break
@@ -97,15 +132,18 @@ def append_lessons(repo: Path, lessons: list[str], run_id: str, today: str) -> N
 
 
 def mark_stale(repo: Path, lesson_substring: str) -> None:
+    """Mark a line stale only if the substring (>= 12 chars) matches the text of exactly one non-stale line."""
     p = _notes_path(repo)
-    if not p.exists() or not lesson_substring:
+    needle = _norm(lesson_substring or "")
+    if not p.exists() or len(needle) < MIN_STALE_CHARS:
         return
-    out = []
-    for ln in p.read_text(errors="replace").splitlines():
-        if lesson_substring.lower() in ln.lower() and not ln.endswith("(stale)"):
-            ln += _STALE
-        out.append(ln)
-    p.write_text("\n".join(out) + "\n")
+    lines = p.read_text(errors="replace").splitlines()
+    hits = [i for i, ln in enumerate(lines)
+            if not ln.rstrip().endswith("(stale)") and needle in _norm(_line_text(ln))]
+    if len(hits) != 1:
+        return
+    lines[hits[0]] += _STALE
+    p.write_text("\n".join(lines) + "\n")
 
 
 def _examples_dir(repo: Path) -> Path:
