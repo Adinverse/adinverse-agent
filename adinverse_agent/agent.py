@@ -123,6 +123,14 @@ class ScriptedAsk:
 
 # ---------------------------------------------------------------- helpers
 
+def _tps(usage: Usage) -> Optional[float]:
+    """Decode speed of the latest model call: llama-server's own timing, else completion tokens over wall time."""
+    t = client.LAST_TIMINGS.get("predicted_per_second")
+    if isinstance(t, (int, float)) and t > 0:
+        return round(float(t), 1)
+    return round(usage.completion_tokens / usage.seconds, 1) if usage.seconds > 0 and usage.completion_tokens else None
+
+
 def _file_diff(key: str, before: Optional[str], after: str) -> str:
     lines = difflib.unified_diff((before or "").splitlines(keepends=True), after.splitlines(keepends=True),
                                  f"a/{key}" if before is not None else "/dev/null", f"b/{key}")
@@ -391,6 +399,7 @@ class _Run:
             prompt = self.ctx.render()
             ctx_tokens = estimate_tokens(self.system + prompt)
             self.deltas.n = n
+            client.LAST_TIMINGS.clear()
             try:
                 action, usage = self.ask(self.system, prompt, ACTION_SCHEMA, max_tokens=MAX_TOKENS,
                                          on_delta=self.deltas)
@@ -443,7 +452,7 @@ class _Run:
                 self.last_note = note
             self.events.emit("action", n=n, action=action, args=args, note=note, prompt_tokens=usage.prompt_tokens,
                              completion_tokens=usage.completion_tokens, ctx_tokens=ctx_tokens,
-                             seconds=round(usage.seconds, 2))
+                             seconds=round(usage.seconds, 2), tps=_tps(usage))
             try:
                 result, ok, compact = self.dispatch(n, action, args)
             except Denied as e:
@@ -475,6 +484,7 @@ class _Run:
                 pass
             self.events.emit("thinking", n=n)
             self.deltas.n = n
+            client.LAST_TIMINGS.clear()
             try:
                 reply, usage = self.ask(system, pctx.render(), PLAN_SCHEMA, max_tokens=PLAN_MAX_TOKENS,
                                         on_delta=self.deltas, thinking=True)
@@ -494,7 +504,7 @@ class _Run:
             args = reply.get("args") if isinstance(reply.get("args"), dict) else {}
             self.events.emit("action", n=n, action=action, args=args, note=str(reply.get("note", ""))[:200],
                              prompt_tokens=usage.prompt_tokens, completion_tokens=usage.completion_tokens,
-                             seconds=round(usage.seconds, 2))
+                             seconds=round(usage.seconds, 2), tps=_tps(usage))
             if action == "plan":
                 text = str(args.get("plan", "")).strip()
                 if text:
