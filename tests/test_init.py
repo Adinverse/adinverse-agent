@@ -26,6 +26,11 @@ class InitTest(unittest.TestCase):
         _git(self.repo, "init", "-q")
         os.environ["ADIN_HOME"] = str(root / "home")
         self.addCleanup(os.environ.pop, "ADIN_HOME", None)
+        self.userhome = root / "userhome"  # never the real ~/.local/bin
+        self.userhome.mkdir()
+        env = mock.patch.dict(os.environ, {"HOME": str(self.userhome)})
+        env.start()
+        self.addCleanup(env.stop)
 
     def notes(self):
         return (self.repo / ".adin" / "notes.md").read_text()
@@ -190,6 +195,36 @@ class InitTest(unittest.TestCase):
             out = init.init_global()
         self.assertEqual(d.call_count, 1)
         self.assertIn("server started (stops itself after 10 min idle)", out)
+
+    # ---- adin init --global: the ~/.local/bin/adin link
+
+    def link(self):
+        return self.userhome / ".local" / "bin" / "adin"
+
+    def test_global_creates_the_symlink(self):
+        out = self._global(None)
+        self.assertTrue(self.link().is_symlink())
+        self.assertEqual(self.link().resolve(), init.CLI_ENTRY)
+        self.assertIn("adin command: linked", out)
+        self.assertIn("adin command: ok", self._global(None))
+
+    def test_global_repairs_a_wrong_symlink(self):
+        self.link().parent.mkdir(parents=True)
+        self.link().symlink_to(self.root / "gone")
+        self.assertIn("adin command: repaired", self._global(None))
+        self.assertEqual(self.link().resolve(), init.CLI_ENTRY)
+
+    def test_global_never_overwrites_a_real_file(self):
+        self.link().parent.mkdir(parents=True)
+        self.link().write_text("#!/bin/sh\necho mine\n")
+        out = self._global(None)
+        self.assertIn("is not a symlink; left alone", out)
+        self.assertEqual(self.link().read_text(), "#!/bin/sh\necho mine\n")
+
+    def test_link_notes_path(self):
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin"}):
+            self.assertIn("not on PATH", init.link_cli())
+
 
 if __name__ == "__main__":
     unittest.main()

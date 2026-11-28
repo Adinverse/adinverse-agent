@@ -137,7 +137,7 @@ def pid_alive(pid) -> bool:
 
 def run_pid(run_id: str):
     """The writer's pid from the run's run_start event, or None (older runs have none)."""
-    for ev in read_events(run_id)[:3]:
+    for ev in read_events(run_id)[:10]:  # queued / server_starting events may come first
         if ev.get("type") == "run_start":
             pid = ev.get("pid")
             return pid if isinstance(pid, int) else None

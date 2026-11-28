@@ -288,10 +288,37 @@ def init_repo(repo: Path, learn_docs: bool = False, preset: str | None = None, l
     return "\n".join(lines)
 
 
+CLI_ENTRY = Path(__file__).resolve().parents[1] / "adin"
+
+
+def link_cli() -> str:
+    """Create or repair ~/.local/bin/adin -> this checkout's `adin`. A real file there is never replaced."""
+    link = Path(os.environ.get("HOME") or Path.home()) / ".local" / "bin" / "adin"
+    if link.is_symlink():
+        if link.resolve() == CLI_ENTRY:
+            msg = f"adin command: ok ({link} -> {CLI_ENTRY})"
+        else:
+            link.unlink()
+            link.symlink_to(CLI_ENTRY)
+            msg = f"adin command: repaired {link} -> {CLI_ENTRY}"
+    elif link.exists():
+        return f"adin command: {link} is not a symlink; left alone (point it at {CLI_ENTRY} yourself)"
+    else:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(CLI_ENTRY)
+        msg = f"adin command: linked {link} -> {CLI_ENTRY}"
+    on_path = any(Path(d).expanduser() == link.parent for d in os.environ.get("PATH", "").split(os.pathsep) if d)
+    return msg if on_path else msg + f"; {link.parent} is not on PATH, add it to use `adin`"
+
+
 def init_global() -> str:
-    """Machine setup: doctor, start the server if it can, then install the instruction files (Task 11)."""
+    """Machine setup: doctor, the ~/.local/bin/adin link, start the server if it can, install the instructions."""
     results = doctor()
     lines = ["adin init --global", *_doctor_lines(results)]
+    try:
+        lines.append(link_cli())
+    except OSError as e:
+        lines.append(f"adin command: could not link ~/.local/bin/adin ({e})")
     checks = {n: ok for n, ok, _ in results}
     if not checks.get("server") and checks.get("llama-server") and checks.get("model file") \
             and paths.env("AUTOSTART") != "0":

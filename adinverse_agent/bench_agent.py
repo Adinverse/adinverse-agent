@@ -3,7 +3,8 @@
 Each run copies a fixture to a temp dir, git-inits and commits it, then runs agent.run with the task's goal and
 check. A run passes when the agent ends green AND an independent `verify` agrees (so the keep-green tasks cannot
 pass by doing nothing). The bench holds the GPU lock for its whole length and starts the server first.
-Metrics rows are NOT written (the bench calls agent.run, not the CLI), so the real stats stay clean.
+Metrics rows are NOT written (the bench calls agent.run, not the CLI), so the real stats stay clean. Each task run
+writes its event stream under its own run id, so `adin visualize` shows bench runs too.
 
   adin bench [--repeat N] [--only NAME] [--json]      adin bench --v1 ...   # the older prompt-level bench
 """
@@ -22,8 +23,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import agent, server
+from . import agent, report, server
 from .client import ServerDown
+from .events import EventWriter
 
 FIXTURES = Path(__file__).resolve().parent.parent / "bench" / "agent"
 GIT = ["git", "-c", "user.name=bench", "-c", "user.email=bench@localhost", "-c", "commit.gpgsign=false"]
@@ -112,10 +114,11 @@ def run_one(task: Task, rep: int, tmp: str) -> dict:
 
 def _run_one(task: Task, rep: int, tmp: str, t0: float) -> dict:
     repo = prepare(task, tmp)
+    run_id = report.new_run_id()
     cfg = agent.RunConfig(goal=task.goal, check=task.check, repo=repo, steps=30, timeout_s=1200, keep=True,
-                          label="bench", kind="bench")
+                          label="bench", kind="bench", run_id=run_id)
     try:
-        res = agent.run(cfg)
+        res = agent.run(cfg, events=EventWriter(run_id))
     except ServerDown as e:
         return {"task": task.name, "rep": rep, "passed": False, "outcome": f"server_down: {e}", "steps": 0,
                 "checks": 0, "tokens": 0, "seconds": round(time.monotonic() - t0, 1)}
@@ -170,6 +173,9 @@ def main(argv=None) -> int:
                     print(f"adin bench: {t.name} rep {rep}", file=sys.stderr, flush=True)
                     rows.append(run_one(t, rep, tmp))
                     server.touch()
+    except server.Busy as e:
+        print(f"adin bench: {e}; another run holds the GPU, retry later", file=sys.stderr)
+        return 5
     except KeyboardInterrupt:
         print("adin bench: interrupted", file=sys.stderr)
         return 130

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local executor: ask a local model (Qwen3.6-27B or gpt-oss-20b via llama-server) for one exact text
+"""adin exec-edit: ask a local model (Qwen3.6-27B or gpt-oss-20b via llama-server) for one exact text
 replacement and apply it only if `old_str` occurs exactly once in the file.
 
 Claude (or a human) writes the spec and picks the anchor; the model only writes the edit;

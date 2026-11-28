@@ -599,6 +599,14 @@ class WriteMtimeTest(RepoCase):
         self.assertGreater(os.stat(self.repo / "a.py").st_mtime_ns, m2)
 
 
+class WriteUtimeTest(RepoCase):
+    def test_utime_failure_does_not_fail_the_write(self):
+        from unittest import mock
+        with mock.patch.object(tools.os, "utime", side_effect=PermissionError("no")):
+            self.ws().edit("a.py", "return 1", "return 2")
+        self.assertIn("return 2", (self.repo / "a.py").read_text())
+
+
 class TolerantSnapshotTest(RepoCase):
     def test_diff_and_checkpoint_skip_a_path_turned_into_a_dir(self):
         self.write("b.py", "B\n")

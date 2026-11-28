@@ -45,6 +45,7 @@ def _held(old: Path) -> str:
     """Why the old data dir may not be moved ('' = free): a live server/watchdog pid or a held gpu.lock."""
     try:
         for tok in (old / "gpu.queue").read_text().split():
+            tok = tok.partition(":")[0]  # lines are `pid:start` (older files: `pid`)
             if tok.isdigit():
                 try:
                     os.kill(int(tok), 0)
