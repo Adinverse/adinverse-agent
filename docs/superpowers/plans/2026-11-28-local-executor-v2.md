@@ -511,6 +511,43 @@ Each model step is one schema-constrained JSON action over llama-server's OpenAI
 - [ ] **Step 4:** Run. Expected: PASS. Manually run `le visualize --last` after any fake run and check that it reads like the spec mock.
 - [ ] **Step 5:** Commit `feat: le visualize — live Claude-style view of runs`.
 
+### Task 10d: `adin init` — set up a repo (and the machine) once
+
+User request 2026-11-28. The command is `adin` (Ruling 4). The per-repo dir is still `.local-executor/` until the final rename.
+
+**Files:**
+- Create: `local_executor/init.py`
+- Modify: `local_executor/cli.py` (subcommand `init [--learn] [--preset NAME] [--global] [--repo DIR]`)
+- Test: `tests/test_init.py`
+
+**Interfaces:**
+- Consumes: `memory.append_lessons`/`load_notes` and `_ensure_excluded`; `triage.install_preset`; `server.health`/`ensure_up`; `install.install` (Task 11 — `--global` calls it if present, else prints "run after Task 11"); `client.ask_action` (only with `--learn`).
+- Produces:
+  - `detect(repo: Path) -> dict` (deterministic, no model):
+    - `languages` (from file extensions and manifests);
+    - `package_manager` (pnpm/npm/yarn/bun from lockfiles, go, pip/uv/poetry);
+    - `commands`: `{test, lint, typecheck, build}` taken from `package.json` scripts, `Makefile` targets, `go.mod` (`go test ./...`, `go vet ./...`), `pyproject.toml`/`pytest.ini` (`pytest`), `Cargo.toml` (`cargo test`);
+    - `layout`: top-level dirs, max 15;
+    - `agent_docs`: the paths of `CLAUDE.md`, `AGENTS.md`, `README*` that exist.
+  - `seed_notes(repo: Path, facts: dict) -> list[str]`: the note lines added. Each fact becomes one line (e.g. "test: pnpm test (package.json)"). A fact already present is skipped, and lines the user edited are never touched. The run id is `init`.
+  - `learn(repo: Path, ask=client.ask_action) -> list[str]`: the model reads `agent_docs` (each capped at 6k chars) and returns ≤ 10 one-line conventions or traps. They go through the same append path. Failures are reported, never fatal.
+  - `doctor() -> list[tuple[str, bool, str]]`: (check, ok, detail) for the git repo, the llama-server binary, the model file, the server health, and free GPU memory (via `nvidia-smi` if present).
+  - `init_repo(repo, learn=False, preset=None) -> str` and `init_global() -> str`: the printed summary, which ends with the suggested check commands, for example `--check "pnpm test"`.
+- Idempotent: a second run changes nothing and prints "already initialised; 0 new notes".
+
+- [ ] **Step 1: Write failing tests** (temp repos, no server):
+  - `test_detect_node_pnpm`: `package.json` with scripts test/lint/typecheck and `pnpm-lock.yaml` give `package_manager == "pnpm"` and `commands["test"] == "pnpm test"`.
+  - `test_detect_go_and_python`: `go.mod` gives `go test ./...`; `pyproject.toml` with `[tool.pytest.ini_options]` gives `pytest`.
+  - `test_seed_idempotent_and_respects_user_edits`: seed, edit a line by hand, seed again. The edited line is unchanged, nothing is duplicated, and `.local-executor/` appears in `.git/info/exclude` once.
+  - `test_learn_uses_fake_model`: a fake `ask` returns 12 lessons; ≤ 10 are added. When the fake raises `ServerDown`, the summary says "learn skipped: server down".
+  - `test_preset_installed`: `preset="example"` writes `.local-executor/triage.toml`.
+  - `test_not_git_repo`: `init_repo` on a plain dir returns a summary with "not a git repo" and creates nothing.
+  - `test_doctor_reports_missing_model`: with `LE_MODEL` pointing at a missing file, that check is not ok and its detail shows the path.
+- [ ] **Step 2:** Run `python3 -m unittest tests.test_init`. Expected: FAIL.
+- [ ] **Step 3:** Implement and wire `adin init`.
+- [ ] **Step 4:** Run. Expected: PASS, full suite. Then run `adin init` once in a scratch clone and read the summary.
+- [ ] **Step 5:** Commit `feat: adin init — seed repo notes, doctor, global setup`.
+
 ### Task 11: Agent instructions for every cloud agent
 
 **Files:**
