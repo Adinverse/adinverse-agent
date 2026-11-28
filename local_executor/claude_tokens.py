@@ -105,18 +105,70 @@ def read_lines(path, subagents):
 DEFAULT_PROJECTS_ROOT = Path("~/.claude-company/projects")
 
 
-def find_session_for_run(run_id: str, projects_root: Path = DEFAULT_PROJECTS_ROOT):
-    """The newest session <projects_root>/*/*.jsonl that mentions run_id (subagent transcripts excluded)."""
+def _run_epoch(run_id: str):
+    """Local-time epoch of a run id's YYYYMMDD-HHMMSS prefix; None when it does not parse."""
+    try:
+        return datetime.strptime(run_id[:15], "%Y%m%d-%H%M%S").timestamp()
+    except ValueError:
+        return None
+
+
+def _scan_file(path, needles, chunk=1 << 20):
+    """Which of the byte strings occur in the file: chunked binary read, no JSON parsing."""
+    found, tail = set(), b""
+    keep = max(len(n) for n in needles) - 1
+    with open(path, "rb") as fh:
+        while True:
+            buf = fh.read(chunk)
+            if not buf:
+                break
+            data = tail + buf
+            found |= {n for n in needles if n in data}
+            tail = data[-keep:] if keep else b""
+    return found
+
+
+def _has_result(path, run_id) -> bool:
+    """The id appears inside a tool_result (the report the call returned), not just quoted in text."""
+    return any(d.get("type") == "user" and not _is_user_prompt(d) and run_id in json.dumps(_blocks(d))
+               for d in _entries(path))
+
+
+def find_sessions_for_runs(run_ids, projects_root=DEFAULT_PROJECTS_ROOT) -> dict:
+    """{run_id: transcript} in one pass over the candidate files (sessions and subagents).
+
+    Files older than the oldest run are skipped by mtime; the rest are substring-scanned in binary, newest
+    first, and a hit counts only when the id is in a tool_result of that file. Runs without a session are absent.
+    """
+    ids = list(dict.fromkeys(run_ids))
     root = Path(projects_root).expanduser()
-    hits = []
-    for f in root.glob("*/*.jsonl"):
+    epochs = [e for e in map(_run_epoch, ids) if e is not None]
+    floor = min(epochs) if epochs else 0
+    files = []
+    for f in [*root.glob("*/*.jsonl"), *root.glob("*/*/subagents/*.jsonl")]:
         try:
-            with open(f, errors="replace") as fh:
-                if any(run_id in line for line in fh):
-                    hits.append(f)
+            m = f.stat().st_mtime
         except OSError:
             continue
-    return max(hits, key=lambda f: f.stat().st_mtime) if hits else None
+        if m >= floor:
+            files.append((m, f))
+    out, needles = {}, {i: i.encode() for i in ids}
+    for _, f in sorted(files, key=lambda x: x[0], reverse=True):
+        todo = [n for i, n in needles.items() if i not in out]
+        if not todo:
+            break
+        try:
+            hit = _scan_file(f, todo)
+        except OSError:
+            continue
+        for i, n in needles.items():
+            if i not in out and n in hit and _has_result(f, i):
+                out[i] = f
+    return out
+
+
+def find_session_for_run(run_id: str, projects_root: Path = DEFAULT_PROJECTS_ROOT):
+    return find_sessions_for_runs([run_id], projects_root).get(run_id)
 
 
 def _entries(path):

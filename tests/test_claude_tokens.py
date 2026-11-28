@@ -1,7 +1,9 @@
 """Claude turns per delegated `le run` — synthetic Claude Code session transcripts."""
 import json
 import tempfile
+import os
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from local_executor import claude_tokens
@@ -43,6 +45,7 @@ def write(dirpath, name, lines):
     p = Path(dirpath) / "proj" / f"{name}.jsonl"
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+    os.utime(p, (2_000_000_000, 2_000_000_000))  # after any run id the tests use
     return p
 
 
@@ -57,6 +60,34 @@ class DelegationTest(unittest.TestCase):
         self.assertEqual(claude_tokens.find_session_for_run(RUN, Path(self.tmp.name)), p)
         self.assertIsNone(claude_tokens.find_session_for_run("20261128-000000-ffff", Path(self.tmp.name)))
         self.assertIsNone(claude_tokens.find_session_for_run(RUN, Path(self.tmp.name) / "missing"))
+
+    def test_old_file_not_read(self):
+        p = write(self.tmp.name, "s1", session_lines())
+        os.utime(p, (1000, 1000))  # long before the run
+        with mock.patch.object(claude_tokens, "_scan_file") as scan:
+            self.assertIsNone(claude_tokens.find_session_for_run(RUN, Path(self.tmp.name)))
+        scan.assert_not_called()
+
+    def test_originating_session_beats_newer_quote(self):
+        orig = write(self.tmp.name, "orig", session_lines())
+        quote = write(self.tmp.name, "quote", [
+            prompt("2026-11-29T10:00:00Z", "what was that run?"),
+            assistant("2026-11-29T10:00:05Z", "q1", [{"type": "text", "text": f"it was {RUN}"}])])
+        os.utime(orig, (2_000_000_000, 2_000_000_000))
+        os.utime(quote, (2_100_000_000, 2_100_000_000))
+        self.assertEqual(claude_tokens.find_session_for_run(RUN, Path(self.tmp.name)), orig)
+
+    def test_subagent_transcript(self):
+        p = Path(self.tmp.name) / "proj" / "sess" / "subagents" / "agent-1.jsonl"
+        p.parent.mkdir(parents=True)
+        p.write_text("\n".join(json.dumps(x) for x in session_lines()) + "\n")
+        os.utime(p, (2_000_000_000, 2_000_000_000))
+        self.assertEqual(claude_tokens.find_session_for_run(RUN, Path(self.tmp.name)), p)
+        self.assertEqual(claude_tokens.delegation_cost(p, RUN, local_rows=[])["turns_after_report"], 1)
+
+    def test_id_split_across_chunks(self):
+        p = write(self.tmp.name, "s1", session_lines())
+        self.assertEqual(claude_tokens._scan_file(p, [RUN.encode()], chunk=7), {RUN.encode()})
 
     def test_delegation_cost_turns(self):
         p = write(self.tmp.name, "s1", session_lines())
