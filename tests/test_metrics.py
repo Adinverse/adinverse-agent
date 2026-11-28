@@ -181,9 +181,6 @@ class StatsRowsTest(unittest.TestCase):
         self.assertIn("2", metrics.format_stats(out))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
     def test_stats_scans_each_file_once(self):
         try:
             from test_claude_tokens import session_lines, write
