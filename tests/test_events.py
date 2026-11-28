@@ -58,6 +58,17 @@ class EventsTest(unittest.TestCase):
         th.join()
         self.assertEqual(got, ["run_start", "action", "run_end"])
 
+    def test_follow_tick_can_stop(self):
+        events.EventWriter("t1").emit("run_start")
+        idles = []
+
+        def tick(idle):
+            idles.append(idle)
+            return idle > 0.1
+        got = [e["type"] for e in events.follow("t1", poll_s=0.02, tick=tick)]
+        self.assertEqual(got, ["run_start"])
+        self.assertGreater(idles[-1], 0.1)
+
     def test_follow_ignores_partial_line(self):
         events.EventWriter("r4").emit("run_start")
         p = events._path("r4")

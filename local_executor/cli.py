@@ -83,6 +83,11 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--global", dest="global_", action="store_true", help="check/provision the machine")
     i.add_argument("--repo", default=".", help="git repo (default: cwd)")
     sub.add_parser("install-instructions", help="install the agent instructions (Claude skill, Codex, Gemini)")
+    vz = sub.add_parser("visualize", help="watch runs live in the terminal (for the human)")
+    g = vz.add_mutually_exclusive_group()
+    g.add_argument("--last", action="store_true", help="the most recent run instead of waiting for the next")
+    g.add_argument("--run", metavar="ID", help="a specific run")
+    vz.add_argument("--no-follow", action="store_true", help="print what is there and exit")
     sub.add_parser("bench", help="benchmark (not yet implemented)")
     return p
 
@@ -320,6 +325,17 @@ def cmd_init(a) -> int:
     return 0
 
 
+def cmd_visualize(a) -> int:
+    from . import events, visualize
+    run_id = a.run
+    if a.last and not run_id:
+        run_id = events.latest_run_id()
+        if run_id is None:
+            print("no runs yet")
+            return 1
+    return visualize.watch(run_id, follow=not a.no_follow)
+
+
 def _stub(name: str) -> int:
     print(f"{CMD} {name}: not yet implemented", file=sys.stderr)
     return 4
@@ -369,6 +385,8 @@ def main(argv=None) -> int:
             files = install.install()
             print("\n".join(files) if files else "nothing written: no agent config dir found")
             return 0
+        if a.cmd == "visualize":
+            return cmd_visualize(a)
         return _stub(a.cmd)
     except KeyboardInterrupt:
         _say(f"{CMD}: interrupted")
