@@ -8,6 +8,7 @@
 Read `adinverse_agent/agent_instructions.md` (it is installed as a skill/instruction block by `adin install-instructions`).
 Short version: `adin capabilities` first, then
 `adin run "<goal>" --check "<cmd>" --brief "<facts>"`; review the report and its `diff:` path; one retry at most.
+`adin plan "<goal>" [--decompose] --json` thinks only (read-only) and prints a plan, or with --decompose a list of chunks; adin-harness uses it.
 Exit codes: 0 green, 1 red (files restored), 2 server down/no GPU room, 3 the model asks (`--resume`), 4 bad args,
 5 GPU busy past `--wait`, 130 interrupted (if the report says `⚠ not restored`, `git diff`/`git checkout` those files first).
 
@@ -50,3 +51,5 @@ Identical token counts across repeats: decoding is deterministic at temperature 
 Tests: `python3 -m unittest discover -s tests`
 
 Design: `docs/superpowers/specs/2026-11-28-local-executor-design.md`
+
+See also: the adinverse-harness repo (`../adinverse-harness`, `docs/superpowers/{specs,plans}/`) for the harness design and plan.

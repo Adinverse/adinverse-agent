@@ -61,10 +61,10 @@ once; add surrounding lines to make it unique. Keep edits small.
 id_ed25519*, credentials*, and the globs in .adin/deny. Do not try to work around a denied path."""
 
 
-def plan_system_prompt(check: str, symbols: bool, steps: int) -> str:
+def plan_system_prompt(check: str, symbols: bool, steps: int, decompose: bool = False, max_chunks: int = 12) -> str:
     sym = ('- symbols {"query": "Name or question"}: locate a symbol and its call paths (CodeGraph index).\n'
            if symbols else "")
-    return f"""You are planning a coding task inside a git repository; a second stage will carry the plan out. \
+    out = f"""You are planning a coding task inside a git repository; a second stage will carry the plan out. \
 You may only look, not change anything. Take one action per reply. Reply with one JSON object: \
 {{"note": "<one-line reason, max 200 chars>", "action": "<name>", "args": {{...}}}}.
 
@@ -83,6 +83,16 @@ Rules:
 - Think briefly. Do not work out expected values or outputs by hand: the second stage writes the code, runs \
 the check `{check}`, and reads the real values from its output.
 - Secrets are denied: .git/, .env* (except .env.example), *.pem, *.key, credentials*, and .adin/deny globs."""
+    if decompose:
+        out += f"""
+
+Instead of one plan, split the task into at most {max_chunks} small chunks in order. Each chunk is one change a \
+careful junior could finish in a few edits: "goal" (what to change, naming files and symbols), "check" (a shell \
+command that fails before the chunk and passes after; use the task's check if no narrower one exists), "files", \
+"needs_thinking" (true when the chunk spans several files or the right place is not obvious), "keep_green" (true \
+when the check already passes before the chunk, e.g. a rename), "depends_on" (numbers of earlier chunks it needs, \
+counting from 1). Put the chunks in args.chunks of the plan action; args.plan is a one-paragraph overview."""
+    return out
 
 
 def plan_block(plan: str) -> str:

@@ -17,7 +17,7 @@ CTX_BUDGET = 48000
 SPACED = ("run_start", "action", "run_end", "ask", "rollback", "stage")  # printed after a blank line
 TITLES = {"grep": "Grep", "read": "Read", "edit": "Update", "create": "Create", "check": "Check",
           "symbols": "Symbols", "list": "List", "done": "Finish"}
-OUTCOMES = {"green": "GREEN", "red": "RED", "ask": "NEEDS ANSWER"}
+OUTCOMES = {"green": "GREEN", "red": "RED", "ask": "NEEDS ANSWER", "planned": "PLANNED", "no_plan": "NO PLAN"}
 CLEAR_KEYS = ("c", "C", "\x0c")  # c or Ctrl-L wipes the screen while watching
 WIPE = "\033[H\033[2J\033[3J"  # home, clear screen, clear scrollback
 
@@ -184,7 +184,7 @@ def render_event(ev: dict, color: bool, width: int, elapsed=None) -> str:
         out.append(f"{p.C}{p.B}? {_fit(ev.get('question', ''), width - 3)}{p.X}")
     elif t == "run_end":
         outcome = str(ev.get("outcome", "?"))
-        c = p.G if outcome == "green" else p.Y if outcome == "ask" else p.R
+        c = p.G if outcome in ("green", "planned") else p.Y if outcome in ("ask", "no_plan") else p.R
         label = OUTCOMES.get(outcome, outcome.upper())
         stats = " · ".join([_plural(int(ev.get("steps") or 0), "step"), _plural(int(ev.get("checks") or 0), "check"),
                             f"{int(round(float(ev.get('seconds') or 0)))}s",

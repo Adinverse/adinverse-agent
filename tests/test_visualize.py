@@ -90,6 +90,11 @@ class RenderTest(unittest.TestCase):
         out = r({"type": "result", "action": "grep", "ok": True, "summary": "3 matches", "detail": "x"})
         self.assertEqual(out.strip(), "⎿  3 matches")
 
+    def test_plan_run_end_is_planned_not_unknown(self):
+        out = r({"type": "run_end", "outcome": "planned", "steps": 2, "checks": 0, "seconds": 3})
+        self.assertIn("PLANNED", out)
+        self.assertIn("NO PLAN", r({"type": "run_end", "outcome": "no_plan", "steps": 2, "checks": 0, "seconds": 3}))
+
     def test_check_and_end(self):
         self.assertIn("✓ 6 passed", r({"type": "check", "green": True, "failures": 0, "digest": "6 passed"}))
         red = r({"type": "check", "green": False, "failures": 1, "digest": "FAIL cart.test.ts\n1 failed"})

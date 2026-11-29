@@ -60,6 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--repo", default=".", help="git repo (default: cwd)")
     r.add_argument("--steps", type=int, help=f"step limit (default {DEFAULT_STEPS})")
     r.add_argument("--plan", action="store_true", help="plan first: read-only steps with thinking on, then execute")
+    r.add_argument("--plan-file", metavar="PATH", help="a finished plan to give the execute stage (instead of --plan)")
     r.add_argument("--plan-steps", type=int, default=8, help="step limit of the --plan stage (default 8)")
     r.add_argument("--timeout", type=_duration, help="run time limit (default 20m)")
     r.add_argument("--wait", type=_duration, help="how long to wait for the GPU (default 30m)")
@@ -69,6 +70,18 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--json", action="store_true", help="print the report as one JSON object")
     r.add_argument("--resume", metavar="ID", help="continue a run that asked a question")
     r.add_argument("--answer", help="the answer, with --resume")
+    pl = sub.add_parser("plan", help="think only (read-only): print a plan, or with --decompose a list of chunks")
+    pl.add_argument("goal", help="what to plan")
+    pl.add_argument("--check", help="the shell command that will verify the work (shown to the model)")
+    pl.add_argument("--brief", help="extra context: TEXT or @file")
+    pl.add_argument("--repo", default=".", help="git repo (default: cwd)")
+    pl.add_argument("--steps", type=int, help="step limit (default 8)")
+    pl.add_argument("--decompose", action="store_true", help="also return a list of chunks to run one by one")
+    pl.add_argument("--max-chunks", type=int, default=12, help="most chunks with --decompose (default 12)")
+    pl.add_argument("--wait", type=_duration, help="how long to wait for the GPU (default 30m)")
+    pl.add_argument("--timeout", type=_duration, help="time limit (default 20m)")
+    pl.add_argument("--label")
+    pl.add_argument("--json", action="store_true", help="print the result as one JSON object")
     for name, text in (("triage", "triage tickets (local model)"), ("digest", "digest a command's output"),
                        ("explore", "answer a question about a repo")):
         sub.add_parser(name, help=text, add_help=False)
@@ -170,6 +183,14 @@ def _config(a):
         return None, "--answer only makes sense with --resume ID"
     if a.resume and a.answer is None:
         return None, "--resume needs --answer TEXT"
+    if a.plan and a.plan_file:
+        return None, "--plan and --plan-file are exclusive"
+    plan_text = None
+    if a.plan_file:
+        try:
+            plan_text = Path(a.plan_file).expanduser().read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            return None, f"cannot read plan file: {e}"
     brief = a.brief
     if brief and brief.startswith("@"):
         try:
@@ -186,6 +207,8 @@ def _config(a):
             cfg.check = a.check
         if brief is not None:
             cfg.brief = brief
+        if plan_text is not None:
+            cfg.plan_text = plan_text
         if a.repo != ".":
             cfg.repo = cfg.cwd = str(Path(a.repo).expanduser().resolve())
         if a.file:
@@ -206,7 +229,8 @@ def _config(a):
         cfg = RunConfig(goal=a.goal, check=a.check, repo=where, cwd=where, brief=brief or "",
                         hints=list(a.file), protect=list(a.protect), steps=DEFAULT_STEPS if a.steps is None else a.steps,
                         timeout_s=DEFAULT_TIMEOUT_S if a.timeout is None else a.timeout, keep=bool(a.keep), label=a.label,
-                        kind=a.kind or capabilities.guess_kind(a.goal), plan=bool(a.plan), plan_steps=a.plan_steps)
+                        kind=a.kind or capabilities.guess_kind(a.goal), plan=bool(a.plan), plan_steps=a.plan_steps,
+                        plan_text=plan_text or "")
     cfg.run_id = report.new_run_id()  # always fresh: a resumed run never overwrites its source
     return cfg, None
 
@@ -262,17 +286,23 @@ def cmd_run(a) -> int:
                 signal.signal(sig, h)
 
 
+def _ensure_server(fake: bool, progress: _Progress) -> None:
+    """Under the GPU lock: start the model server if needed (not with a fake script). May raise ServerDown."""
+    if fake:
+        return
+    if paths.env("AUTOSTART") != "0" and not client.health():
+        progress.emit("server_starting")
+        _say(f"{CMD}: starting the model server")
+    server.ensure_up()
+
+
 def _run_locked(a, cfg, run_id, wait, fake, state, t_lock, progress) -> int:
     wall_s = 0.0
     try:
         try:
             with server.gpu_lock(wait, on_wait=progress_waiting(progress, wait), run_id=run_id):
                 state["queue_s"] = time.monotonic() - t_lock
-                if not fake:
-                    if paths.env("AUTOSTART") != "0" and not client.health():
-                        progress.emit("server_starting")
-                        _say(f"{CMD}: starting the model server")
-                    server.ensure_up()
+                _ensure_server(fake, progress)
                 state["started"] = True
                 t0 = time.monotonic()
                 try:
@@ -326,6 +356,86 @@ def _run_locked(a, cfg, run_id, wait, fake, state, t_lock, progress) -> int:
         _say(f"{CMD}: could not save run: {e}")
     _metrics(cfg, run_id, METRIC_OUTCOME.get(res.outcome, "failed"), res.outcome, state["queue_s"], res, wall_s)
     _print_result(a, run_id, res)
+    return res.exit_code
+
+
+def _plan_config(a):
+    """RunConfig for `adin plan` from the flags; returns (cfg, error_message)."""
+    for name, val in (("--steps", a.steps), ("--timeout", a.timeout), ("--max-chunks", a.max_chunks)):
+        if val is not None and val <= 0:
+            return None, f"{name} must be greater than 0"
+    brief = a.brief
+    if brief and brief.startswith("@"):
+        try:
+            brief = Path(brief[1:]).expanduser().read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            return None, f"cannot read brief file: {e}"
+    where = str(Path(a.repo).expanduser().resolve())
+    top = _toplevel(Path(where))
+    if top is None:
+        return None, f"not a git repository: {where}"
+    cfg = RunConfig(goal=a.goal, check=a.check or "(none given)", repo=str(top), cwd=where, brief=brief or "",
+                    plan_steps=8 if a.steps is None else a.steps,
+                    timeout_s=DEFAULT_TIMEOUT_S if a.timeout is None else a.timeout, label=a.label, kind="plan")
+    cfg.run_id = report.new_run_id()
+    return cfg, None
+
+
+def _plan_metrics(cfg, run_id, outcome, queue_s=0.0, res=None, wall_s=0.0, started=True) -> None:
+    try:
+        meter = metrics.Meter()
+        if res is not None:
+            meter.add(res.usage[0], res.usage[1], res.usage[2])
+        metrics.record("plan", "plan", "green" if outcome == "planned" else "failed", meter, label=cfg.label,
+                       extra={"run_id": run_id, "steps": res.plan_steps if res else 0, "repo": cfg.repo,
+                              "run_outcome": outcome, "queue_s": round(queue_s, 2), "wall_s": round(wall_s, 1),
+                              "started": started})
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def cmd_plan(a) -> int:
+    cfg, err = _plan_config(a)
+    if err:
+        return _bad(err)
+    run_id = cfg.run_id
+    wait = a.wait if a.wait is not None else DEFAULT_WAIT_S
+    fake = bool(paths.env("FAKE_SCRIPT"))
+    progress = _Progress(run_id)
+    t_lock = time.monotonic()
+    queue_s, wall_s, res = 0.0, 0.0, None
+    try:
+        try:
+            with server.gpu_lock(wait, on_wait=progress_waiting(progress, wait), run_id=run_id):
+                queue_s = time.monotonic() - t_lock
+                _ensure_server(fake, progress)
+                t0 = time.monotonic()
+                try:
+                    res = agent.plan_only(cfg, decompose=a.decompose, max_chunks=a.max_chunks, events=progress)
+                finally:
+                    wall_s = time.monotonic() - t0
+        except server.Busy:
+            msg = f"GPU busy for {wait}s; do the task yourself or retry later"
+            _plan_metrics(cfg, run_id, "busy", time.monotonic() - t_lock, started=False)
+            print(json.dumps({"run_id": run_id, "outcome": "busy", "exit_code": 5, "message": msg}) if a.json
+                  else f"{CMD}: GPU BUSY — {msg} (run {run_id})")
+            return 5
+        except ServerDown as e:
+            res = agent.PlanResult(outcome="server_down", exit_code=2, plan="", files=[], chunks=[], plan_steps=0,
+                                   usage=client.Usage(0, 0, 0.0), seconds=0.0,
+                                   note=f"{e}; do the task yourself")
+    except KeyboardInterrupt:
+        _plan_metrics(cfg, run_id, "interrupted", queue_s, started=False)
+        msg = f"{CMD}: INTERRUPTED — nothing was changed (run {run_id})"
+        print(json.dumps({"run_id": run_id, "outcome": "interrupted", "exit_code": 130, "message": msg})
+              if a.json else msg)
+        return 130
+    try:
+        report.save_plan(run_id, cfg, res)
+    except OSError as e:
+        _say(f"{CMD}: could not save plan: {e}")
+    _plan_metrics(cfg, run_id, res.outcome, queue_s, res, wall_s)
+    print(report.render_plan_json(run_id, res) if a.json else report.render_plan_text(run_id, res))
     return res.exit_code
 
 
@@ -473,6 +583,8 @@ def main(argv=None) -> int:
             signal.signal(signal.SIGTERM, _on_sigterm)
         if a.cmd == "run":
             return cmd_run(a)
+        if a.cmd == "plan":
+            return cmd_plan(a)
         if a.cmd == "stop" or (a.cmd == "server" and a.action == "stop"):
             code, msg = server.stop_on_demand(a.force)
             print(msg)

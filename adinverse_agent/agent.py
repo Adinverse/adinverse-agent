@@ -43,7 +43,7 @@ REQUIRED = {"grep": ("pattern",), "read": ("path",), "symbols": ("query",), "edi
             "create": ("path", "content"), "ask": ("question",)}
 EXIT = {"green": 0, "red": 1, "server_down": 2, "ask": 3}
 
-__all__ = ["ACTION_SCHEMA", "RunConfig", "RunResult", "ScriptedAsk", "run"]
+__all__ = ["ACTION_SCHEMA", "PlanResult", "RunConfig", "RunResult", "ScriptedAsk", "plan_only", "run"]
 
 
 @dataclass
@@ -65,6 +65,7 @@ class RunConfig:
     cwd: Optional[str] = None  # where the caller ran adin (inside repo): the check runs here, relative paths resolve here
     plan: bool = False  # --plan: a read-only planning stage with thinking on, before the execute loop
     plan_steps: int = 8  # the planning stage's own step limit (cfg.steps is the execute stage's)
+    plan_text: str = ""  # --plan-file: a finished plan from outside; goes into the goal like a --plan stage's, no stage runs
 
 
 @dataclass
@@ -89,6 +90,19 @@ class RunResult:
     kept: bool = False  # cfg.keep: a non-green run left its edits on disk
     unrestored_why: dict = field(default_factory=dict)  # path -> reason, only for "changed outside the run"
     plan_steps: int = 0  # steps the --plan stage took
+
+
+@dataclass
+class PlanResult:
+    outcome: str  # "planned" | "no_plan" | "server_down"
+    exit_code: int  # 0 | 1 | 2
+    plan: str
+    files: List[str]
+    chunks: List[dict]  # [] unless decompose
+    plan_steps: int
+    usage: Usage
+    seconds: float
+    note: str
 
 
 # ---------------------------------------------------------------- fake model for the CLI subprocess tests
@@ -236,6 +250,7 @@ class _Run:
         self.deltas = _Deltas(events, now, self.deadline)
         self.signalled = False
         self.system = ""
+        self.decompose, self.pctx = False, None  # plan_only(decompose=True); the planning steps' context
 
     # ---- check ---------------------------------------------------------------------------------------------
 
@@ -487,16 +502,15 @@ class _Run:
 
     # ---- the --plan stage ----------------------------------------------------------------------------------
 
-    def plan_stage(self):
-        """Read-only steps with thinking on, ending in a `plan` action (or the step limit). The plan, or what the
-        steps found, goes into the execute context with up to PLAN_PRELOAD files already read. ServerDown and
+    def _plan_loop(self, system: str) -> Tuple[Optional[str], List[str], dict]:
+        """Read-only steps with thinking on until a `plan` action is accepted, the plan step limit or the
+        deadline. Returns (plan or None, files to preload, the accepted plan action's args). With
+        self.decompose a plan without a `chunks` list is rejected. The steps stay in self.pctx. ServerDown and
         _DeadlineHit propagate."""
         cfg = self.cfg
-        system = plan_system_prompt(cfg.check, (self.repo / ".codegraph").is_dir(), cfg.plan_steps)
-        pctx = Context(self.ctx.goal, self.ctx.hints, self.ctx.repo_map, self.ctx.memory, brief=cfg.brief,
-                       budget=paths.ctx_tokens() - PLAN_MAX_TOKENS - estimate_tokens(system) - 256)
-        self.events.emit("stage", stage="plan", steps=cfg.plan_steps)
-        plan, files = None, []
+        pctx = self.pctx = Context(self.ctx.goal, self.ctx.hints, self.ctx.repo_map, self.ctx.memory,
+                                   brief=cfg.brief,
+                                   budget=paths.ctx_tokens() - PLAN_MAX_TOKENS - estimate_tokens(system) - 256)
         while self.plan_steps < cfg.plan_steps and self.now() < self.deadline:
             n = self.plan_steps + 1
             try:
@@ -528,12 +542,16 @@ class _Run:
                              seconds=round(usage.seconds, 2), tps=_tps(usage))
             if action == "plan":
                 text = str(args.get("plan", "")).strip()
-                if text:
+                if not text:
+                    result, ok, compact = "plan needs a non-empty 'plan' text", False, "plan rejected (empty)"
+                elif self.decompose and not isinstance(args.get("chunks"), list):
+                    result, ok, compact = ("plan needs a list of chunks in args.chunks, as the rules say",
+                                           False, "plan rejected (no chunks)")
+                else:
                     plan = text[:PLAN_CHARS]
                     files = [f for f in args.get("files") or [] if isinstance(f, str)][:PLAN_PRELOAD]
                     self.events.emit("result", n=n, action="plan", ok=True, summary="plan ready", detail=plan)
-                    break
-                result, ok, compact = "plan needs a non-empty 'plan' text", False, "plan rejected (empty)"
+                    return plan, files, args
             elif action in EXPLORE:
                 try:
                     result, ok, compact = self.dispatch(n, action, args)
@@ -546,10 +564,23 @@ class _Run:
                                        "then send plan"), False, f"{action} refused (planning)"
             pctx.add(Step(n, action, args, result, compact))
             self.events.emit("result", n=n, action=action, ok=ok, summary=compact, detail=result[:DETAIL_CHARS])
+        return None, [], {}
+
+    def _no_plan_text(self) -> str:
+        found = [s.compact for s in self.pctx.steps] if self.pctx is not None else []
+        return "No plan was finished. What planning looked at:\n" + "\n".join(f"- {c}" for c in found) \
+            if found else ""
+
+    def plan_stage(self):
+        """Read-only steps with thinking on, ending in a `plan` action (or the step limit). The plan, or what the
+        steps found, goes into the execute context with up to PLAN_PRELOAD files already read. ServerDown and
+        _DeadlineHit propagate."""
+        cfg = self.cfg
+        system = plan_system_prompt(cfg.check, (self.repo / ".codegraph").is_dir(), cfg.plan_steps)
+        self.events.emit("stage", stage="plan", steps=cfg.plan_steps)
+        plan, files, _ = self._plan_loop(system)
         if plan is None:
-            found = [s.compact for s in pctx.steps]
-            plan = "No plan was finished. What planning looked at:\n" + "\n".join(f"- {c}" for c in found) \
-                if found else ""
+            plan = self._no_plan_text()
         if plan:
             self.ctx.goal += "\n\n" + plan_block(plan)
         for f in files:
@@ -639,6 +670,8 @@ def run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWr
                 except _DeadlineHit:
                     r.outcome = "red"
                     r.run_note = f"run timed out after {cfg.timeout_s}s (--timeout), during the plan stage"
+            if cfg.plan_text:
+                r.ctx.goal += "\n\n" + plan_block(cfg.plan_text[:PLAN_CHARS])
             r.loop()
             finished = True
         except KeyboardInterrupt:
@@ -710,3 +743,44 @@ def run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWr
                      diff=r.diff, test_edits=r.test_edits, keep_green=r.keep_green, brief_tokens=r.ctx.brief_tokens,
                      brief_cut=r.ctx.brief_cut, unrestored=r.unrestored, kept=cfg.keep,
                      unrestored_why=r.unrestored_why, plan_steps=r.plan_steps)
+
+
+PLAN_EXIT = {"planned": 0, "no_plan": 1, "server_down": 2}
+
+
+def plan_only(cfg: RunConfig, decompose: bool = False, max_chunks: int = 12, ask=client.ask_action,
+              now=time.monotonic, events=NullWriter()) -> PlanResult:
+    """The planning stage alone: read-only steps with thinking on, cfg.plan_steps of them, within cfg.timeout_s.
+    No baseline check, no execute loop, nothing edited, so nothing to restore. With `decompose` the plan action
+    must carry args.chunks; non-dict entries are dropped and the list is cut to max_chunks."""
+    if ask is client.ask_action and paths.env("FAKE_SCRIPT"):
+        ask = ScriptedAsk.from_file(paths.env("FAKE_SCRIPT"))
+    r = _Run(cfg, ask, now, events)
+    r.decompose = decompose
+    events.emit("run_start", ctx=paths.ctx_tokens(), goal=cfg.goal, check=cfg.check, repo=str(r.repo),
+                hints=cfg.hints, kind="plan", caller=_caller(), run_id=r.run_id, label=cfg.label, pid=os.getpid(),
+                steps=cfg.plan_steps)
+    system = plan_system_prompt(cfg.check, (r.repo / ".codegraph").is_dir(), cfg.plan_steps, decompose, max_chunks)
+    plan, files, args, outcome, note = None, [], {}, "no_plan", ""
+    try:
+        plan, files, args = r._plan_loop(system)
+        if plan is not None:
+            outcome = "planned"
+        elif now() >= r.deadline:
+            note = f"planning timed out after {cfg.timeout_s}s (--timeout)"
+        else:
+            note = f"step limit reached ({cfg.plan_steps} plan steps)"
+    except ServerDown as e:
+        outcome, note = "server_down", f"model server down: {str(e)[:200]}"
+    except _DeadlineHit:
+        note = f"planning timed out after {cfg.timeout_s}s (--timeout), model call aborted"
+    chunks = [c for c in args.get("chunks") or [] if isinstance(c, dict)][:max_chunks] if decompose else []
+    if plan is None:
+        plan = r._no_plan_text()
+    seconds = round(now() - r.t0, 2)
+    exit_code = PLAN_EXIT[outcome]
+    events.emit("run_end", outcome=outcome, exit_code=exit_code, steps=r.plan_steps, checks=0, seconds=seconds,
+                local_tokens=sum(r.usage[:2]), lessons=0, example_saved=False, unrestored=[],
+                plan_steps=r.plan_steps)
+    return PlanResult(outcome=outcome, exit_code=exit_code, plan=plan, files=files, chunks=chunks,
+                      plan_steps=r.plan_steps, usage=r.usage, seconds=seconds, note=note)

@@ -1,10 +1,12 @@
 """The --plan stage: read-only steps with thinking on, then the execute loop with the plan in its context."""
 import os
+import subprocess
+import sys
 import unittest
 from unittest import mock
 
 from adinverse_agent import agent, client, prompts, report, visualize
-from adinverse_agent.client import BadOutput, Usage
+from adinverse_agent.client import BadOutput, ServerDown, Usage
 from tests import test_agent as ta
 from tests.test_agent import CHECK, DONE, GREEN_EDIT, GREP, READ, Recorder
 
@@ -47,6 +49,16 @@ class PlanStageTest(unittest.TestCase):
         self.assertEqual(stages, ["plan", "execute"])
         end = [d for t, d in rec.events if t == "run_end"][0]
         self.assertEqual(end["plan_steps"], 2)
+
+    def test_plan_text_goes_into_goal_without_stage(self):
+        fake = PlanFake([GREEN_EDIT, CHECK, DONE])
+        res = agent.run(self.cfg(plan_text="Change total to add."), ask=fake)
+        self.assertEqual(res.outcome, "green")
+        self.assertEqual(fake.plan_calls(), [])
+        first = fake.agent_calls()[0]["user"]
+        self.assertIn("# Plan (from your planning stage", first)
+        self.assertIn("Change total to add.", first)
+        self.assertEqual(res.brief_tokens, 0)
 
     def test_edit_refused_while_planning(self):
         fake = PlanFake([GREEN_EDIT, PLAN, GREEN_EDIT, CHECK, DONE])
@@ -108,6 +120,86 @@ class PlanRenderTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"ADIN_TEMPLATE_KWARGS": ""}):
             self.assertFalse(client.template_kwargs("low")["enable_thinking"])
             self.assertTrue(client.template_kwargs("low", True)["enable_thinking"])
+
+
+CHUNK = {"goal": "Change total in calc.py to add.", "check": "python3 check.py", "files": ["calc.py"],
+         "needs_thinking": False, "keep_green": False, "depends_on": []}
+PLAN_WITH_CHUNKS = {"action": "plan", "note": "ready",
+                    "args": {"plan": "One chunk.", "files": ["calc.py"], "chunks": [CHUNK]}}
+
+
+class PlanOnlyTest(unittest.TestCase):
+    setUp, make_repo, cfg, calc = ta.AgentTest.setUp, ta.AgentTest.make_repo, ta.AgentTest.cfg, ta.AgentTest.calc
+
+    def test_plan_only_returns_plan_and_touches_nothing(self):
+        fake = PlanFake([GREP, PLAN])
+        res = agent.plan_only(self.cfg(), ask=fake)
+        self.assertEqual((res.outcome, res.exit_code), ("planned", 0))
+        self.assertEqual(res.plan, "Change total in calc.py to add.")
+        self.assertEqual(res.files, ["calc.py"])
+        self.assertEqual(res.chunks, [])
+        self.assertEqual(res.plan_steps, 2)
+        self.assertEqual(self.calc(), ta.BROKEN)
+        self.assertTrue(fake.calls and all(c["thinking"] for c in fake.calls))
+
+    def test_plan_only_step_limit_is_no_plan(self):
+        fake = PlanFake([GREP, READ, READ])
+        res = agent.plan_only(self.cfg(plan_steps=2), ask=fake)
+        self.assertEqual((res.outcome, res.exit_code), ("no_plan", 1))
+        self.assertTrue(res.plan.startswith("No plan was finished"))
+        self.assertEqual(res.plan_steps, 2)
+
+    def test_plan_only_server_down(self):
+        res = agent.plan_only(self.cfg(), ask=PlanFake([ServerDown("gone")]))
+        self.assertEqual((res.outcome, res.exit_code), ("server_down", 2))
+
+    def test_plan_only_timeout_is_no_plan(self):
+        res = agent.plan_only(self.cfg(), ask=PlanFake([GREP, agent._DeadlineHit()]))
+        self.assertEqual((res.outcome, res.exit_code), ("no_plan", 1))
+        self.assertIn("timed out", res.note)
+
+    def test_decompose_returns_chunks_capped(self):
+        chunks = [dict(CHUNK, goal=f"chunk {i}") for i in range(14)] + ["not a chunk"]
+        action = {"action": "plan", "note": "ready", "args": {"plan": "Overview.", "chunks": chunks}}
+        fake = PlanFake([action])
+        res = agent.plan_only(self.cfg(), decompose=True, max_chunks=12, ask=fake)
+        self.assertEqual(res.outcome, "planned")
+        self.assertEqual(len(res.chunks), 12)
+        self.assertTrue(all(isinstance(c, dict) for c in res.chunks))
+        self.assertIn("at most 12 small chunks", fake.calls[0]["system"])
+
+    def test_decompose_without_chunks_is_rejected_then_accepted(self):
+        fake = PlanFake([PLAN, PLAN_WITH_CHUNKS])
+        res = agent.plan_only(self.cfg(), decompose=True, ask=fake)
+        self.assertEqual(res.outcome, "planned")
+        self.assertEqual(res.plan_steps, 2)
+        self.assertGreaterEqual(len(res.chunks), 1)
+        self.assertIn("chunks", fake.calls[1]["user"])
+
+    def test_plan_only_emits_run_start_and_end(self):
+        rec = Recorder()
+        agent.plan_only(self.cfg(), ask=PlanFake([PLAN]), events=rec)
+        start = [d for t, d in rec.events if t == "run_start"]
+        end = [d for t, d in rec.events if t == "run_end"]
+        self.assertEqual(start[0]["kind"], "plan")
+        self.assertEqual(end[0]["outcome"], "planned")
+
+
+class PlanFileCliTest(unittest.TestCase):
+    def adin(self, *args):
+        from tests.test_cli import ADIN
+        return subprocess.run([sys.executable, ADIN, "run", "x", "--check", "true", *args], capture_output=True,
+                              text=True, env={**os.environ, "ADIN_AUTOSTART": "0"})
+
+    def test_plan_file_and_plan_flag_exclusive(self):
+        r = self.adin("--plan", "--plan-file", "x")
+        self.assertEqual(r.returncode, 4)
+        self.assertIn("exclusive", r.stderr)
+
+    def test_plan_file_missing(self):
+        r = self.adin("--plan-file", "/nonexistent")
+        self.assertEqual(r.returncode, 4)
+        self.assertIn("cannot read plan file", r.stderr)
 
 
 if __name__ == "__main__":
