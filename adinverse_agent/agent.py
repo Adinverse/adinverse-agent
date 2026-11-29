@@ -413,6 +413,24 @@ class _Run:
             finally:
                 self.deltas.flush()
 
+    def _settle_on_best_green(self) -> bool:
+        """At the step limit: if a check was green during this run, end green with the files as at that check
+        (later edits rolled back). A green baseline with no change made does not count."""
+        if self.best_score != 0:
+            return False
+        if self.edited_since_check or not self.last_green:
+            try:
+                self.ws.rollback(self.checkpoint)
+            except RestoreIncomplete:
+                return False
+            self.edited_since_check, self.last_green = False, True
+        if self.keep_green and not self.ws.diff():
+            return False
+        self.events.emit("rollback", n=self.steps, reason="step limit: back to the last green check",
+                         paths=self.ws.touched())
+        self.outcome = "green"
+        return True
+
     def loop(self):
         while self.outcome is None:
             if self.now() >= self.deadline:
@@ -420,7 +438,10 @@ class _Run:
                 self.run_note = f"run timed out after {self.cfg.timeout_s}s (--timeout)"
                 break
             if self.steps >= self.cfg.steps:
-                self.outcome, self.run_note = "red", f"step limit reached ({self.cfg.steps} steps)"
+                if self._settle_on_best_green():
+                    self.run_note = f"step limit reached ({self.cfg.steps} steps); kept the last green check"
+                else:
+                    self.outcome, self.run_note = "red", f"step limit reached ({self.cfg.steps} steps)"
                 break
             n = self.steps + 1
             try:
