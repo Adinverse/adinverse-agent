@@ -94,6 +94,8 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--last", action="store_true", help="the most recent run instead of waiting for the next")
     g.add_argument("--run", metavar="ID", help="a specific run")
     vz.add_argument("--no-follow", action="store_true", help="print what is there and exit")
+    vz.add_argument("--clear", action="store_true",
+                    help="clear the screen before each run (while watching, c or Ctrl-L clears it any time)")
     sub.add_parser("bench", help="agent bench on 3 fixture repos (--v1: older prompt-level bench)")
     return p
 
@@ -380,7 +382,7 @@ def cmd_visualize(a) -> int:
         if run_id is None:
             print("no runs yet")
             return 1
-    return visualize.watch(run_id, follow=not a.no_follow)
+    return visualize.watch(run_id, follow=not a.no_follow, clear=a.clear)
 
 
 def _stub(name: str) -> int:

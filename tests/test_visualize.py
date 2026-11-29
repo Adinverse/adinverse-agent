@@ -238,6 +238,18 @@ class RenderTest(unittest.TestCase):
         self.assertTrue(buf.getvalue().endswith("\r\033[K"))
         self.assertNotIn("\033[s", buf.getvalue())
 
+    def test_wipe_clears_and_redraws_status(self):
+        buf = io.StringIO()
+        scr = visualize._Screen(buf, False, True, W)
+        scr.event(START)
+        scr.event({"type": "stream", "text": "half a line"})
+        scr.wipe()
+        out = buf.getvalue()
+        self.assertIn(visualize.WIPE, out)
+        self.assertIn("queue 0", out[out.index(visualize.WIPE):])  # the status line is back after the wipe
+        self.assertIsNone(scr.col)
+        self.assertGreater(scr.drawn, 0)
+
     def test_status_line(self):
         s = visualize.status_line({"step": 5, "steps": 30, "ctx": 14000, "elapsed": 48, "queue": 0}, False)
         self.assertEqual(s, "✻ step 5/30 · ctx 14k/48k · 48s · queue 0")
@@ -339,6 +351,56 @@ class WatchTest(Base):
         self.assertEqual(rc, 0)
         self.assertNotIn("stale2", out.getvalue())
         self.assertIn("Done", out.getvalue())
+
+    def test_clear_flag_wipes_before_the_run(self):
+        write_run("clr1")
+        out = io.StringIO()
+        self.assertEqual(visualize.watch("clr1", follow=False, out=out, clear=True), 0)
+        self.assertTrue(out.getvalue().startswith(visualize.WIPE))
+        out = io.StringIO()
+        visualize.watch("clr1", follow=False, out=out)
+        self.assertNotIn(visualize.WIPE, out.getvalue())
+
+    def test_c_key_wipes_while_following(self):
+        write_run("key1", outcome=False)
+        presses = iter(["", "x", "c"])
+
+        def keys():
+            return next(presses, "")
+
+        def finish():
+            time.sleep(0.8)
+            EventWriter("key1").emit("run_end", outcome="green", exit_code=0, steps=1, checks=1, seconds=1,
+                                     local_tokens=1, lessons=0, example_saved=False)
+        th = threading.Thread(target=finish)
+        th.start()
+        out = io.StringIO()
+        rc = visualize.watch("key1", follow=True, out=out, keys=keys)
+        th.join()
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertEqual(text.count(visualize.WIPE), 1)
+        self.assertLess(text.index(visualize.WIPE), text.index("Done"))
+
+    def test_ctrl_l_wipes_while_waiting(self):
+        presses = iter(["", "\x0c"])
+        out = io.StringIO()
+        calls = {"n": 0}
+
+        def sleeper(s):
+            calls["n"] += 1
+            if calls["n"] > 2:
+                raise KeyboardInterrupt
+        with mock.patch.object(visualize.time, "sleep", sleeper):
+            rc = visualize.watch(None, follow=True, out=out, keys=lambda: next(presses, ""))
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn(visualize.WIPE, text)
+        self.assertEqual(text.count("waiting for a run… (c to clear, Ctrl-C to quit)"), 2)
+
+    def test_key_reader_without_tty_is_none(self):
+        with visualize._key_reader(io.StringIO()) as reader:
+            self.assertIsNone(reader)
 
 
 if __name__ == "__main__":
