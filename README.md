@@ -51,3 +51,5 @@ Identical token counts across repeats: decoding is deterministic at temperature 
 Tests: `python3 -m unittest discover -s tests`
 
 Design: `docs/superpowers/specs/2026-11-28-local-executor-design.md`
+
+See also: the adinverse-harness repo (`../adinverse-harness`, `docs/superpowers/{specs,plans}/`) for the harness design and plan.

@@ -35,6 +35,23 @@ the whole edit loop. Use it for work a command can verify.
 10. Don't edit files in the repo while a run is going. A file changed outside the run is never restored; the report
     lists it as `⚠ not restored: <path> (changed outside the run)`.
 
+## Several steps, one final check: hand it to adin-harness
+
+When a task is several mechanical steps with one final check (a plan's tasks 3-7, a ticket), do not loop `adin run`
+yourself. Hand the whole thing to the harness as a background command and do other work until it finishes:
+
+```
+adin-harness run "<task>" --check "<cmd>" --brief @<file> [--repo DIR] [--json]
+```
+
+- exit 0: merge or cherry-pick the printed `branch:`.
+- exit 1: finish only what `remaining:` lists (commit in the reported worktree), then `adin-harness resume ID` so the fix is recorded.
+- exit 3: the model asks a question: `adin-harness resume ID --answer "<text>"`.
+- exit 2 or 5: do it yourself.
+- exit 4: read the message; often the worktree environment (add `.adin/harness.json`).
+
+Keep `adin run` for single edits.
+
 ## Commands
 
 ```
