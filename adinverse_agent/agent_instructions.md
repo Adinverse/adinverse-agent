@@ -45,10 +45,15 @@ adin-harness run "<task>" --check "<cmd>" --brief @<file> [--repo DIR] [--json]
 ```
 
 - exit 0: merge or cherry-pick the printed `branch:`.
-- exit 1: finish only what `remaining:` lists (commit in the reported worktree), then `adin-harness resume ID` so the fix is recorded.
+- exit 1: fix the ✗ chunk (or finish everything in `remaining:`), commit in the `worktree:` path from the report, then
+  `adin-harness resume ID`: if the final check passes the job ends green, otherwise the harness continues the rest.
+  Commit everything first; resume refuses a worktree with uncommitted changes.
 - exit 3: the model asks a question: `adin-harness resume ID --answer "<text>"`.
+- exit 130: the job was interrupted: `adin-harness resume ID`.
 - exit 2 or 5: do it yourself.
 - exit 4: read the message; often the worktree environment (add `.adin/harness.json`).
+
+If `adin-harness` is not on PATH, use `adin run` only.
 
 Keep `adin run` for single edits.
 
