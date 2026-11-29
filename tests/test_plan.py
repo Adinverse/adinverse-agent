@@ -48,6 +48,16 @@ class PlanStageTest(unittest.TestCase):
         end = [d for t, d in rec.events if t == "run_end"][0]
         self.assertEqual(end["plan_steps"], 2)
 
+    def test_plan_text_goes_into_goal_without_stage(self):
+        fake = PlanFake([GREEN_EDIT, CHECK, DONE])
+        res = agent.run(self.cfg(plan_text="Change total to add."), ask=fake)
+        self.assertEqual(res.outcome, "green")
+        self.assertEqual(fake.plan_calls(), [])
+        first = fake.agent_calls()[0]["user"]
+        self.assertIn("# Plan (from your planning stage", first)
+        self.assertIn("Change total to add.", first)
+        self.assertEqual(res.brief_tokens, 0)
+
     def test_edit_refused_while_planning(self):
         fake = PlanFake([GREEN_EDIT, PLAN, GREEN_EDIT, CHECK, DONE])
         res = agent.run(self.cfg(plan=True), ask=fake)
@@ -112,3 +122,22 @@ class PlanRenderTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PlanFileCliTest(unittest.TestCase):
+    def adin(self, *args):
+        import subprocess
+        import sys
+        from tests.test_cli import ADIN
+        return subprocess.run([sys.executable, ADIN, "run", "x", "--check", "true", *args], capture_output=True,
+                              text=True, env={**os.environ, "ADIN_AUTOSTART": "0"})
+
+    def test_plan_file_and_plan_flag_exclusive(self):
+        r = self.adin("--plan", "--plan-file", "x")
+        self.assertEqual(r.returncode, 4)
+        self.assertIn("exclusive", r.stderr)
+
+    def test_plan_file_missing(self):
+        r = self.adin("--plan-file", "/nonexistent")
+        self.assertEqual(r.returncode, 4)
+        self.assertIn("cannot read plan file", r.stderr)

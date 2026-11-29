@@ -60,6 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--repo", default=".", help="git repo (default: cwd)")
     r.add_argument("--steps", type=int, help=f"step limit (default {DEFAULT_STEPS})")
     r.add_argument("--plan", action="store_true", help="plan first: read-only steps with thinking on, then execute")
+    r.add_argument("--plan-file", metavar="PATH", help="a finished plan to give the execute stage (instead of --plan)")
     r.add_argument("--plan-steps", type=int, default=8, help="step limit of the --plan stage (default 8)")
     r.add_argument("--timeout", type=_duration, help="run time limit (default 20m)")
     r.add_argument("--wait", type=_duration, help="how long to wait for the GPU (default 30m)")
@@ -170,6 +171,14 @@ def _config(a):
         return None, "--answer only makes sense with --resume ID"
     if a.resume and a.answer is None:
         return None, "--resume needs --answer TEXT"
+    if a.plan and a.plan_file:
+        return None, "--plan and --plan-file are exclusive"
+    plan_text = None
+    if a.plan_file:
+        try:
+            plan_text = Path(a.plan_file).expanduser().read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            return None, f"cannot read plan file: {e}"
     brief = a.brief
     if brief and brief.startswith("@"):
         try:
@@ -186,6 +195,8 @@ def _config(a):
             cfg.check = a.check
         if brief is not None:
             cfg.brief = brief
+        if plan_text is not None:
+            cfg.plan_text = plan_text
         if a.repo != ".":
             cfg.repo = cfg.cwd = str(Path(a.repo).expanduser().resolve())
         if a.file:
@@ -206,7 +217,8 @@ def _config(a):
         cfg = RunConfig(goal=a.goal, check=a.check, repo=where, cwd=where, brief=brief or "",
                         hints=list(a.file), protect=list(a.protect), steps=DEFAULT_STEPS if a.steps is None else a.steps,
                         timeout_s=DEFAULT_TIMEOUT_S if a.timeout is None else a.timeout, keep=bool(a.keep), label=a.label,
-                        kind=a.kind or capabilities.guess_kind(a.goal), plan=bool(a.plan), plan_steps=a.plan_steps)
+                        kind=a.kind or capabilities.guess_kind(a.goal), plan=bool(a.plan), plan_steps=a.plan_steps,
+                        plan_text=plan_text or "")
     cfg.run_id = report.new_run_id()  # always fresh: a resumed run never overwrites its source
     return cfg, None
 

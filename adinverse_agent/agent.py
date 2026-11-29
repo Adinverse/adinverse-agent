@@ -65,6 +65,7 @@ class RunConfig:
     cwd: Optional[str] = None  # where the caller ran adin (inside repo): the check runs here, relative paths resolve here
     plan: bool = False  # --plan: a read-only planning stage with thinking on, before the execute loop
     plan_steps: int = 8  # the planning stage's own step limit (cfg.steps is the execute stage's)
+    plan_text: str = ""  # --plan-file: a finished plan from outside; goes into the goal like a --plan stage's, no stage runs
 
 
 @dataclass
@@ -639,6 +640,8 @@ def run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWr
                 except _DeadlineHit:
                     r.outcome = "red"
                     r.run_note = f"run timed out after {cfg.timeout_s}s (--timeout), during the plan stage"
+            if cfg.plan_text:
+                r.ctx.goal += "\n\n" + plan_block(cfg.plan_text[:PLAN_CHARS])
             r.loop()
             finished = True
         except KeyboardInterrupt:
