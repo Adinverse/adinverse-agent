@@ -200,6 +200,18 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(res.steps, 3)
         self.assertEqual(self.calc(), BROKEN)
 
+    def test_step_limit_after_green_check_keeps_green_state(self):
+        worse = {"action": "edit", "args": {"path": "calc.py", "old_str": "return a + b", "new_str": "return a * b"},
+                 "note": "tweak"}
+        res = agent.run(self.cfg(steps=4), ask=Fake([GREEN_EDIT, CHECK, worse, READ, READ]))
+        self.assertEqual(res.outcome, "green")
+        self.assertEqual(res.exit_code, 0)
+        self.assertEqual(self.calc(), FIXED)
+
+    def test_step_limit_with_only_baseline_green_stays_red(self):
+        res = agent.run(self.cfg(steps=2), ask=Fake([READ, READ, READ]))
+        self.assertNotEqual(res.outcome, "green")
+
     def test_keep_flag_leaves_red_edits(self):
         res = agent.run(self.cfg(steps=1, keep=True), ask=Fake([GREEN_EDIT]))
         self.assertEqual(res.outcome, "red")
