@@ -1,7 +1,10 @@
 """`adin visualize`: watch a run live in the terminal, in the same Claude Code look as exec_edit's View.
 
 Reads the run's event stream (events.py); never talks to the model server."""
+import contextlib
+import os
 import re
+import select
 import sys
 import time
 
@@ -15,6 +18,8 @@ SPACED = ("run_start", "action", "run_end", "ask", "rollback", "stage")  # print
 TITLES = {"grep": "Grep", "read": "Read", "edit": "Update", "create": "Create", "check": "Check",
           "symbols": "Symbols", "list": "List", "done": "Finish"}
 OUTCOMES = {"green": "GREEN", "red": "RED", "ask": "NEEDS ANSWER"}
+CLEAR_KEYS = ("c", "C", "\x0c")  # c or Ctrl-L wipes the screen while watching
+WIPE = "\033[H\033[2J\033[3J"  # home, clear screen, clear scrollback
 
 
 def _fit(text: str, width: int) -> str:
@@ -316,6 +321,13 @@ class _Screen:
             self.out.write(style.Palette(self.color).X + "\n")
             self.col = None
 
+    def wipe(self):
+        """Clear the terminal (and its scrollback); the spinner and status line come back."""
+        self._end_stream()
+        self.drawn = 0
+        self.out.write(WIPE)
+        self._bottom()
+
     def tick(self):
         if self.tty and self.t0 is not None and self.col is None:
             if time.monotonic() - self.last_queue > 2:
@@ -333,12 +345,17 @@ class _Screen:
         self.out.flush()
 
 
-def _render_run(run_id: str, follow: bool, out, tty: bool, color: bool, width: int) -> int:
+def _render_run(run_id: str, follow: bool, out, tty: bool, color: bool, width: int, keys=None,
+                clear: bool = False) -> int:
     """0 = ended with run_end, 1 = the writer died without one (or the run has no events)."""
     scr = _Screen(out, color, tty, width)
     seen_end, pid = False, None
+    if clear:
+        out.write(WIPE)
 
     def tick(idle: float) -> bool:
+        if keys is not None and _wants_clear(keys):
+            scr.wipe()
         scr.tick()
         return idle >= IDLE_S and not events.pid_alive(pid) if pid is not None else False
 
@@ -366,33 +383,81 @@ def _render_run(run_id: str, follow: bool, out, tty: bool, color: bool, width: i
     return 0
 
 
-def watch(run_id, follow: bool, out=sys.stdout) -> int:
+def _wants_clear(keys) -> bool:
+    return any(k in CLEAR_KEYS for k in keys())
+
+
+@contextlib.contextmanager
+def _key_reader(stdin=None):
+    """Yield a callable returning the keys pressed since the last call ('' when none), or None when stdin is no TTY.
+    cbreak mode (not raw): Ctrl-C still raises KeyboardInterrupt; the terminal is restored on exit."""
+    stdin = stdin or sys.stdin
+    try:
+        fd = stdin.fileno()
+        if not os.isatty(fd):
+            raise OSError
+        import termios
+        import tty as _tty
+        saved = termios.tcgetattr(fd)
+        _tty.setcbreak(fd)
+    except (OSError, ValueError, ImportError, AttributeError):
+        yield None
+        return
+
+    def read() -> str:
+        got = ""
+        while select.select([fd], [], [], 0)[0]:
+            ch = os.read(fd, 32)
+            if not ch:
+                break
+            got += ch.decode("utf-8", errors="ignore")
+        return got
+    try:
+        yield read
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+
+def watch(run_id, follow: bool, out=sys.stdout, clear: bool = False, keys=None) -> int:
+    """clear: wipe the screen before each run. keys: a callable returning pressed keys (tests); by default stdin is
+    read on a TTY in follow mode, where c / Ctrl-L wipes the screen."""
     tty = bool(getattr(out, "isatty", lambda: False)())
+    if keys is None and follow and tty:
+        with _key_reader() as reader:
+            return _watch(run_id, follow, out, tty, clear, reader)
+    return _watch(run_id, follow, out, tty, clear, keys)
+
+
+def _watch(run_id, follow: bool, out, tty: bool, clear: bool, keys) -> int:
     color = tty and style.use_color()
     width = style.term_width() if tty else 80
+    hint = "c to clear, Ctrl-C to quit" if keys is not None else "Ctrl-C to quit"
     try:
         if run_id:
             if not events.read_events(run_id) and not follow:
                 out.write(f"no such run: {run_id}\n")
                 return 1
-            return _render_run(run_id, follow, out, tty, color, width)
+            return _render_run(run_id, follow, out, tty, color, width, keys, clear)
         if not follow:
             rid = events.latest_run_id()
             if rid is None:
                 out.write("no runs yet\n")
                 return 1
-            return _render_run(rid, False, out, tty, color, width)
+            return _render_run(rid, False, out, tty, color, width, clear=clear)
         shown, announced = set(), False
         while True:
             rid = events.live_current_run_id()
             if rid and rid not in shown:
                 shown.add(rid)
                 announced = False
-                _render_run(rid, True, out, tty, color, width)
+                _render_run(rid, True, out, tty, color, width, keys, clear)
                 out.flush()
                 continue
+            if keys is not None and _wants_clear(keys):
+                out.write(WIPE)
+                announced = False
             if not announced:
-                out.write("waiting for a run… (Ctrl-C to quit)\n")
+                out.write(f"waiting for a run… ({hint})\n")
                 out.flush()
                 announced = True
             time.sleep(0.3)
