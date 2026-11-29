@@ -50,6 +50,35 @@ def save_run(run_id: str, cfg: RunConfig, res: RunResult) -> Path:
     return d
 
 
+def save_plan(run_id: str, cfg: RunConfig, res) -> Path:
+    _check_id(run_id)
+    d = _dir(run_id)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "plan.json").write_text(render_plan_json(run_id, res, indent=2) + "\n", encoding="utf-8")
+    return d
+
+
+def render_plan_json(run_id: str, res, indent=None) -> str:
+    return json.dumps({"run_id": run_id, "outcome": res.outcome, "exit_code": res.exit_code, "plan": res.plan,
+                       "files": res.files, "chunks": res.chunks, "steps": res.plan_steps,
+                       "local_tokens": res.usage[0] + res.usage[1], "seconds": res.seconds, "note": res.note},
+                      ensure_ascii=False, indent=indent)
+
+
+def render_plan_text(run_id: str, res) -> str:
+    head = {"planned": "PLANNED", "no_plan": "NO PLAN", "server_down": "SERVER DOWN"}.get(res.outcome, res.outcome)
+    lines = [f"⏺ adin plan: {head} ({res.plan_steps} steps, {int(round(res.seconds))}s, run {run_id})"]
+    if res.note:
+        lines.append(f"note: {res.note}")
+    if res.plan:
+        lines += ["", res.plan]
+    if res.files:
+        lines += ["", "files: " + ", ".join(res.files)]
+    for i, c in enumerate(res.chunks, 1):
+        lines.append(f"chunk {i}: {c.get('goal', '')}  [check: {c.get('check', '')}]")
+    return "\n".join(lines)
+
+
 def load_resume(run_id: str) -> RunConfig:
     _check_id(run_id)
     f = _dir(run_id) / "run.json"

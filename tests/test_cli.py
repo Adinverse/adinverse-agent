@@ -160,6 +160,61 @@ class TestRun(CliCase):
         self.assertNotIn("Traceback", err)
 
 
+PLAN_ACTION = {"action": "plan", "note": "ready",
+               "args": {"plan": "Change total in calc.py to add.", "files": ["calc.py"]}}
+CHUNK_A = {"goal": "fix total", "check": "python3 check.py", "files": ["calc.py"], "needs_thinking": False,
+           "keep_green": False, "depends_on": []}
+CHUNK_B = {**CHUNK_A, "goal": "add docs", "depends_on": [0]}
+
+
+class TestPlan(CliCase):
+    def plan(self, entries, *args, cwd=None):
+        return self.adin("plan", "fix total", "--json", *args, env=self.script(entries), cwd=cwd)
+
+    def test_plan_json(self):
+        r = self.plan([PLAN_ACTION])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = json.loads(r.stdout)
+        self.assertEqual(d["outcome"], "planned")
+        self.assertTrue(d["plan"])
+        self.assertEqual(d["chunks"], [])
+        self.assertEqual(d["exit_code"], 0)
+        self.assertEqual((self.repo / "calc.py").read_text(), BROKEN)
+        self.assertTrue((self.home / "runs" / d["run_id"] / "plan.json").is_file())
+
+    def test_plan_decompose_json(self):
+        entry = {**PLAN_ACTION, "args": {**PLAN_ACTION["args"], "chunks": [CHUNK_A, CHUNK_B]}}
+        d = json.loads(self.plan([entry], "--decompose", "--check", "true").stdout)
+        self.assertEqual(len(d["chunks"]), 2)
+        for c in d["chunks"]:
+            self.assertIn("goal", c)
+            self.assertIn("check", c)
+
+    def test_plan_no_plan_exit_1(self):
+        r = self.plan([READ], "--steps", "1")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(json.loads(r.stdout)["outcome"], "no_plan")
+
+    def test_plan_server_down_exit_2(self):
+        r = self.plan([{"_raise": "ServerDown"}])
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(json.loads(r.stdout)["outcome"], "server_down")
+
+    def test_plan_not_git_exit_4(self):
+        r = self.plan([PLAN_ACTION], cwd=self.plain)
+        self.assertEqual(r.returncode, 4)
+
+    def test_plan_text_output(self):
+        r = self.adin("plan", "fix total", env=self.script([PLAN_ACTION]))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Change total in calc.py", r.stdout)
+
+    def test_plan_metrics_row(self):
+        self.plan([PLAN_ACTION])
+        rows = [json.loads(l) for l in (self.home / "metrics.jsonl").read_text().splitlines()]
+        self.assertEqual([x["tool"] for x in rows], ["plan"])
+
+
 class TestFixRound(CliCase):
     def last_row(self):
         return metrics.load(str(self.home / "metrics.jsonl"))[-1]
