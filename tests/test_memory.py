@@ -55,7 +55,7 @@ class MemoryTest(unittest.TestCase):
         (d / "notes.md").write_text("\n".join(lines) + "\n")
         self.assertGreater(sum(map(len, lines)), 20000)
         out = memory.load_notes(self.repo)
-        self.assertLessEqual(estimate_tokens(out), 2000)
+        self.assertLessEqual(estimate_tokens(out), 5000)
         self.assertIn("lesson number 0399", out)
         self.assertNotIn("lesson number 0000", out)
 
@@ -68,7 +68,7 @@ class MemoryTest(unittest.TestCase):
         with (self.repo / ".adin/notes.md").open("a") as f:
             f.write("- " + "y" * 20000 + " (r, d)\n")
         out = memory.load_notes(self.repo)
-        self.assertLessEqual(estimate_tokens(out), 2000)
+        self.assertLessEqual(estimate_tokens(out), 5000)
         self.assertIn("keep this older note", out)
 
     def test_mark_stale_guards(self):

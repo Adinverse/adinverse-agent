@@ -49,7 +49,7 @@ def _read_lines(repo: Path) -> list[str]:
     return p.read_text(errors="replace").splitlines() if p.exists() else []
 
 
-def load_notes(repo: Path, cap_tokens: int = 2000) -> str:
+def load_notes(repo: Path, cap_tokens: int = 5000) -> str:
     """Non-stale notes, newest lines kept when over the token cap. Each line is truncated (hand-edited
     huge lines included), so one line can never push out the older notes."""
     lines = [ln[:MAX_LINE_CHARS] for ln in _read_lines(repo) if ln.strip() and not ln.rstrip().endswith("(stale)")]
