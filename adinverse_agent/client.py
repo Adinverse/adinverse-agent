@@ -33,6 +33,7 @@ class RequestRejected(BadOutput):
         self.status, self.body = status, body
 
 
+LAST_REASONING: list = [""]  # reasoning text of the latest streamed answer (planning feeds it back)
 LAST_TIMINGS: dict = {}  # llama-server `timings` of the latest streamed answer (predicted_per_second = decode speed)
 
 
@@ -127,6 +128,7 @@ def _stream(system, user, schema, view, name, max_tokens, effort, temperature, o
     req = urllib.request.Request(URL, json.dumps(body).encode(), {"Content-Type": "application/json"})
     content, reasoning, usage, t0 = "", "", None, time.time()
     LAST_TIMINGS.clear()
+    LAST_REASONING[0] = ""
     view.thinking_start()
     with urllib.request.urlopen(req, timeout=300) as resp:
         for raw in resp:
@@ -145,6 +147,7 @@ def _stream(system, user, schema, view, name, max_tokens, effort, temperature, o
                     on_delta(delta["reasoning_content"])
                 view.thinking(delta["reasoning_content"])
                 reasoning += delta["reasoning_content"]
+                LAST_REASONING[0] = reasoning
                 if is_looping(reasoning):
                     view.thinking_end()
                     if getattr(view, "meter", None) is not None:

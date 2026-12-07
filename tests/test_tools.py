@@ -164,6 +164,29 @@ class ProtectTest(RepoCase):
         got = tools.protected_from_check("python3 -m unittest tests.test_x", self.repo, cwd=self.repo / "sub")
         self.assertEqual(got, {"sub/tests/test_x.py"})
 
+    def test_protected_from_check_follows_dir_flag(self):
+        self.write("app/src/a.test.ts", "x\n")
+        self.write("lib/src/b.test.ts", "x\n")
+        got = tools.protected_from_check(
+            "pnpm --dir app exec vitest run src/a.test.ts ../lib/src/b.test.ts", self.repo)
+        self.assertEqual(got, {"app/src/a.test.ts", "lib/src/b.test.ts"})
+        self.assertEqual(tools.protected_from_check("cd app && npx vitest run src/a.test.ts", self.repo),
+                         {"app/src/a.test.ts"})
+        self.assertEqual(tools.protected_from_check("pnpm --dir=app exec vitest run src/a.test.ts", self.repo),
+                         {"app/src/a.test.ts"})
+
+    def test_linter_targets_stay_editable(self):
+        # the harness chunk check: tests must pass, then eslint on the source the model is meant to change
+        self.write("app/src/a.test.ts", "x\n")
+        self.write("app/src/a.ts", "x\n")
+        got = tools.protected_from_check(
+            "pnpm --dir app exec vitest run src/a.test.ts --maxWorkers=1 && "
+            "pnpm --dir app exec eslint src/a.ts", self.repo)
+        self.assertEqual(got, {"app/src/a.test.ts"})
+        self.write("t.py", "x\n")
+        self.write("b.py", "x\n")
+        self.assertEqual(tools.protected_from_check("ruff check b.py ; python3 t.py", self.repo), {"t.py"})
+
     def test_is_test_path(self):
         for rel in ["src/a.test.ts", "tests/test_x.py", "src/b.spec.js", "src/__tests__/c.ts"]:
             self.assertTrue(tools.is_test_path(rel), rel)
@@ -632,10 +655,10 @@ class ReadTest(RepoCase):
         self.assertIn("binary file", ws.read("bin.dat"))
         out = ws.read("big.txt")
         lines = out.splitlines()
-        self.assertEqual(len(lines), 201)
+        self.assertEqual(len(lines), 401)
         self.assertEqual(lines[0], "    1| row 1")
-        self.assertEqual(lines[199], "  200| row 200")
-        self.assertIn("… truncated, use start/end", lines[200])
+        self.assertEqual(lines[399], "  400| row 400")
+        self.assertIn("… truncated, use start/end", lines[400])
         self.assertIn(" 4000| row 4000", ws.read("big.txt", start=4000, end=4001))
         self.assertIn("caf�", ws.read("latin.txt"))
         with self.assertRaises(EditRejected) as cm:
@@ -713,6 +736,16 @@ class GrepListSymbolsTest(RepoCase):
     def test_symbols_unavailable_without_codegraph(self):
         with self.assertRaises(Unavailable):
             self.ws().symbols("Workspace")
+
+
+class IsTestPathTest(unittest.TestCase):
+    def test_domain_words_are_not_tests(self):
+        from adinverse_agent.tools import is_test_path
+        for f in ("a/test-table-detail-section.tsx", "lib/latest-tests/search.ts", "src/latest.ts", "check.py"):
+            self.assertFalse(is_test_path(f), f)
+        for f in ("a/__tests__/x.tsx", "a/x.test.ts", "a/x.spec.tsx", "lib/src/test/opts.tsx", "x_test.go",
+                  "test_calc.py", "tests/a.py", "FooTest.java"):
+            self.assertTrue(is_test_path(f), f)
 
 
 if __name__ == "__main__":

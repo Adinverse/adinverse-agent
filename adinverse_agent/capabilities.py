@@ -6,9 +6,14 @@ import statistics
 import subprocess
 from pathlib import Path
 
-from . import agent, client, context, memory, metrics, paths, server
+from . import agent, cards, client, context, memory, metrics, paths, server, tiers
 
-KINDS = ("fix", "add-test", "rename", "i18n", "repeated-edit", "other")
+KINDS = ("fix", "add-test", "feature-chunk", "rename", "i18n", "repeated-edit", "other")
+
+
+def role_for_kind(kind) -> str:
+    """The executor role a task kind runs as: add-test is the unit-test executor, everything else the code executor."""
+    return "unit-test" if kind == "add-test" else "code"
 MIN_RUNS, DELEGATE_RATE, AVOID_RATE = 3, 0.6, 0.3
 _RULES = (
     ("rename", (r"rename",)),
@@ -103,11 +108,36 @@ def repo_info(repo: Path | None) -> dict | None:
             "codegraph": (Path(repo) / ".codegraph").is_dir()}
 
 
+def bench_dir(repo: Path | None) -> Path | None:
+    """The project's ticket bench folder (`.adin/bench`), where `bench --suite tickets --publish` writes."""
+    return paths.repo_dir(repo) / "bench" if repo else None
+
+
+def bench_roles(tier_name: str, folder: Path | None) -> dict | None:
+    """Per-role green rates from <folder>/results-<tier>.json; None when there is no bench for the tier yet."""
+    if folder is None:
+        return None
+    try:
+        d = json.loads((folder / f"results-{tier_name}.json").read_text(encoding="utf-8"))
+        roles = d["roles"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return roles if isinstance(roles, dict) else None
+
+
+def tier_info(repo: Path | None = None) -> dict:
+    name = tiers.active_tier()
+    t = tiers.load()[name]
+    return {"name": name, "roles_on": list(t.roles_on),
+            "roles_off": [r for r in cards.ROLES if r not in t.roles_on], "model": t.model.name or None,
+            "bench": bench_roles(name, bench_dir(repo))}
+
+
 def collect(repo: Path | None = None) -> dict:
     path = metrics.metrics_path()
     rows = metrics.load(path) if path else []
     return {"can": CAN, "cannot": CANNOT, "limits": limits(), "track_record": track_record(rows),
-            "status": status(), "repo": repo_info(repo)}
+            "status": status(), "repo": repo_info(repo), "tier": tier_info(repo)}
 
 
 def render_text(data: dict) -> str:
@@ -115,6 +145,17 @@ def render_text(data: dict) -> str:
     out = ["adin capabilities", "can:"] + [f"  - {c}" for c in data["can"]]
     out += ["cannot:"] + [f"  - {c}" for c in data["cannot"]]
     out.append("limits: " + ", ".join(lim[k] for k in ("context", "steps", "time", "concurrency", "brief")))
+    if data.get("tier"):
+        tr_ = data["tier"]
+        out.append(f"tier: {tr_['name']}; roles on: {', '.join(tr_['roles_on'])}; "
+                   f"off: {', '.join(tr_['roles_off']) or 'none'}")
+        bench = tr_.get("bench")
+        if not bench:
+            out.append("  ticket bench: no ticket bench yet")
+        for role, b in (bench or {}).items():
+            out.append(f"  ticket bench {role}: {b.get('green')}/{b.get('n')} green "
+                       f"({float(b.get('green_rate', 0)):.0%}), ~{b.get('median_minutes', 0):g} min"
+                       + (" (flagged)" if b.get("flagged") else ""))
     out.append("track record: (all repos; medians over green runs)")
     tr = data["track_record"]
     if not tr:

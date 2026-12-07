@@ -5,6 +5,7 @@ Data dir: ~/.local/share/adinverse-agent (ADIN_HOME overrides; tests point it at
 ~/.local/share/local-executor is renamed into place once, when nothing holds it.
 """
 import fcntl
+import json
 import os
 import shutil
 import subprocess
@@ -34,13 +35,27 @@ def env(name: str, default: str = "") -> str:
 
 
 DEFAULT_CTX = 49152
-PROFILE_CTX = {"mtp": 24576}  # MTP's draft head and buffers leave room for only 24k on 16 GB
+PROFILE_CTX: dict = {}  # per-profile defaults; Qwen3.8 MTP fits 48k on 16 GB (14.5 GB used), like the plain profile
+
+
+def setup_file() -> Path:
+    return data_dir() / "setup.json"
+
+
+def read_setup() -> dict:
+    """The `adin setup` result ({} when setup never ran or the file is unreadable)."""
+    try:
+        d = json.loads(setup_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
 
 
 def ctx_tokens() -> int:
-    """The model's context window in tokens (ADIN_CTX, default 48k, 24k for the mtp profile): the server's -c and the
-    agent's budget."""
+    """The model's context window in tokens (ADIN_CTX, else the setup tier's, default 48k): the server's -c and the agent's budget."""
     dflt = PROFILE_CTX.get(env("PROFILE", "qwen27b"), DEFAULT_CTX)
+    if not env("PROFILE") and isinstance(read_setup().get("ctx"), int):
+        dflt = read_setup()["ctx"]
     try:
         n = int(env("CTX", str(dflt)))
     except ValueError:

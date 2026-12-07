@@ -179,6 +179,9 @@ class FailingTestsTest(unittest.TestCase):
         self.assertEqual(digest.failing_tests(VITEST),
                          ["src/sections/x/__tests__/form.test.tsx > Form > shows error on negative price"])
 
+    def test_vitest_project_tag(self):
+        self.assertEqual(digest.failing_tests(" FAIL  |unit| src/a.test.ts > s > one\n"), ["src/a.test.ts > s > one"])
+
     def test_go_build(self):
         self.assertEqual(digest.failing_tests(GO_BUILD), [])
 

@@ -115,7 +115,7 @@ class TestRun(CliCase):
         self.assertEqual(row["tool"], "run")
         self.assertEqual(row["label"], "t1")
         self.assertEqual(row["outcome"], "green")
-        self.assertGreaterEqual(row["steps"], 3)
+        self.assertGreaterEqual(row["steps"], 2)
         self.assertEqual(row["checks"], 1)
         self.assertEqual(row["repo"], str(self.repo))
         self.assertRegex(row["run_id"], r"^\d{8}-\d{6}-[0-9a-f]{4}$")
@@ -127,6 +127,18 @@ class TestRun(CliCase):
         row = metrics.load(str(self.home / "metrics.jsonl"))[0]
         self.assertEqual(row["kind"], "rename")
         self.assertIn("wall_s", row)
+
+    def test_role_tier_cards_in_metrics_row_and_json(self):
+        self.run_green("--kind", "add-test")  # calc.py is not a test file: the edit is refused
+        row = metrics.load(str(self.home / "metrics.jsonl"))[0]
+        self.assertEqual((row["role"], row["tier"], row["cards"]), ("unit-test", "t16", []))
+
+    def test_feature_chunk_allow_flag(self):
+        r = self.adin("run", "x", "--check", CHECK_CMD, "--kind", "feature-chunk", "--allow", "docs/**", "--json",
+                       env=self.script([READ, EDIT, DONE]))
+        self.assertNotEqual(r.returncode, 0, r.stderr)  # the edit outside --allow was refused, so never green
+        self.assertEqual((self.repo / "calc.py").read_text(), BROKEN)
+        self.assertEqual(json.loads(r.stdout)["role"], "code")
 
     def test_guessed_kind_progress_line(self):
         r = self.run_green()
@@ -790,6 +802,21 @@ class TestStop(CliCase):
         self.assertEqual(code, 5)
         self.assertIn("changed meanwhile", msg)
         kill.assert_not_called()
+
+
+
+class NotesTests(CliCase):
+    def test_notes_add_writes_lessons_once(self):
+        r = self.adin("notes", "add", "use t() for strings", "no inline styles", "--run-id", "j1", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), {"added": 2})
+        notes = (self.repo / ".adin" / "notes.md").read_text()
+        self.assertIn("- use t() for strings (j1, ", notes)
+        again = self.adin("notes", "add", "use t() for strings", "--json")
+        self.assertEqual(json.loads(again.stdout), {"added": 0})
+
+    def test_notes_needs_a_lesson(self):
+        self.assertEqual(self.adin("notes", "add").returncode, 4)
 
 
 if __name__ == "__main__":

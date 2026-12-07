@@ -47,7 +47,7 @@ class RenderTest(unittest.TestCase):
         out = r(START)
         for s in ("╭─ adin", "goal: fix rounding", "check: npx vitest", "╰"):
             self.assertIn(s, out)
-        self.assertIn("✻", out)
+        self.assertIn("◌", out)
         self.assertTrue(all(len(ln) <= W for ln in out.splitlines()), out)
 
     def test_long_goal_still_fits(self):
@@ -58,11 +58,11 @@ class RenderTest(unittest.TestCase):
         out = r({"type": "action", "n": 1, "action": "grep", "args": {"pattern": "total", "glob": "*.ts"},
                  "note": "the total…"})
         self.assertIn('⏺ Grep("total", glob="*.ts")', out)
-        self.assertIn('✻ "the total…"', out)
+        self.assertIn('◌ "the total…"', out)
         out = r({"type": "action", "n": 2, "action": "read", "args": {"path": "src/a.ts", "start": 1, "end": 60},
                  "note": ""})
         self.assertIn("⏺ Read(src/a.ts:1-60)", out)
-        self.assertNotIn("✻", out)
+        self.assertNotIn("◌", out)
         self.assertIn("⏺ Check", r({"type": "action", "action": "check", "args": {}}))
         self.assertIn('⏺ Symbols("Cart")', r({"type": "action", "action": "symbols", "args": {"query": "Cart"}}))
 
@@ -110,7 +110,7 @@ class RenderTest(unittest.TestCase):
     def test_rollback_ask_thinking_stream(self):
         self.assertIn("↶ rolled back: worse", r({"type": "rollback", "reason": "worse"}))
         self.assertIn("? which one?", r({"type": "ask", "question": "which one?"}))
-        self.assertIn("✻ Thinking…", r({"type": "thinking", "n": 1}))
+        self.assertIn("◌ Thinking…", r({"type": "thinking", "n": 1}))
         self.assertIn("(12s)", r({"type": "thinking", "n": 1}, elapsed=12))
         self.assertIn("hello", r({"type": "stream", "text": "hello"}))
 
@@ -257,7 +257,7 @@ class RenderTest(unittest.TestCase):
 
     def test_status_line(self):
         s = visualize.status_line({"step": 5, "steps": 30, "ctx": 14000, "elapsed": 48, "queue": 0}, False)
-        self.assertEqual(s, "✻ step 5/30 · ctx 14k/48k · 48s · queue 0")
+        self.assertEqual(s, "◌ step 5/30 · ctx 14k/48k · 48s · queue 0")
         self.assertNotIn("\x1b", s)
         self.assertIn("\x1b", visualize.status_line({"step": 1}, True))
 
@@ -410,3 +410,14 @@ class WatchTest(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RoleFieldsTest(unittest.TestCase):
+    def test_role_tier_and_cards_shown(self):
+        from adinverse_agent import visualize as v
+        start = v.render_event({"type": "run_start", "goal": "g", "check": "c", "repo": "/r", "role": "code",
+                                "tier": "t12"}, False, 100)
+        self.assertIn("role code · tier t12", start)
+        end = v.render_event({"type": "run_end", "outcome": "green", "cards": ["api-hooks", "i18n"]}, False, 100)
+        self.assertIn("rule cards: api-hooks, i18n", end)
+        self.assertNotIn("rule cards", v.render_event({"type": "run_end", "outcome": "green"}, False, 100))

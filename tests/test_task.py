@@ -165,6 +165,28 @@ class FailureScoreTest(unittest.TestCase):
                          float("inf"))
 
 
+    def test_vitest_project_tag_counts_tests(self):
+        out = (" FAIL  |unit| src/a.test.ts > hasPage > is false for deleted rows\nAssertionError: x\n"
+               " Test Files  1 failed | 2 passed (3)\n      Tests  1 failed | 28 passed (29)\n")
+        self.assertEqual(task.failure_score(False, out), 1)
+        self.assertEqual(task.describe_failures(out), "1 test(s) failed")
+
+    def test_vitest_tag_without_summary_counts_fail_lines(self):
+        out = " FAIL  |unit| src/a.test.ts > s > one\n FAIL  |unit| src/b.test.ts > s > two\n"
+        self.assertEqual(task.failure_score(False, out), 2)
+
+    def test_file_that_does_not_load_outranks_failing_tests(self):
+        broken = (" FAIL  |unit| src/x.test.ts [ src/x.test.ts ]\nError: Failed to resolve import\n"
+                  "      Tests  5 failed | 18 passed (23)\n")
+        loaded = "      Tests  12 failed | 18 passed (30)\n"
+        self.assertEqual(task.failure_score(False, broken), 1005)
+        self.assertLess(task.failure_score(False, loaded), task.failure_score(False, broken))
+        self.assertIn("1 test file(s) failed to load", task.describe_failures(broken))
+
+    def test_lint_problems_count(self):
+        self.assertEqual(task.failure_score(False, "\u2716 3 problems (3 errors, 0 warnings)\n"), 3)
+
+
 class SnapshotTest(unittest.TestCase):
     def test_restore_round_trip(self):
         with tempfile.TemporaryDirectory() as d:
