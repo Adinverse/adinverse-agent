@@ -1,0 +1,23 @@
+[
+  {
+    "name": "py-discount",
+    "from": "one-line edit: use a module constant instead of a repeated literal",
+    "fixture": "py-discount",
+    "tool": "exec_edit",
+    "file": "shop/pricing.py",
+    "spec": "In apply_discount, replace the literal `0.1` in `(1 - 0.1)` with `MEMBER_RATE`. Keep indentation and all other code identical.",
+    "anchor": "(1 - 0.1)",
+    "before": 100,
+    "check": "python3 -m unittest -q test_pricing"
+  },
+  {
+    "name": "py-discount-task",
+    "from": "same edit through the task tool with a test command",
+    "fixture": "py-discount",
+    "tool": "task",
+    "task": "apply_discount ignores MEMBER_RATE and hard-codes 0.1. Make it use MEMBER_RATE. Do not change shipping_fee.",
+    "regions": ["shop/pricing.py::def apply_discount::0,10"],
+    "test": "python3 -m unittest -q test_pricing",
+    "check": "python3 -m unittest -q test_pricing"
+  }
+]
