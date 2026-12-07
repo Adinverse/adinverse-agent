@@ -55,11 +55,20 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("goal", nargs="?", help="what to do")
     r.add_argument("--check", help="shell command that must pass")
     r.add_argument("--brief", help="extra context: TEXT or @file")
-    r.add_argument("--file", action="append", default=[], metavar="PATH", help="a file to look at first (repeatable)")
+    r.add_argument("--file", "--hint", dest="file", action="append", default=[], metavar="PATH",
+                   help="a file to look at first (repeatable; --hint is what adin-harness sends)")
     r.add_argument("--protect", action="append", default=[], metavar="PATH", help="read-only for the model (repeatable)")
+    r.add_argument("--allow", action="append", default=[], metavar="GLOB",
+                   help="edit/create only paths matching this glob (repeatable; add-test defaults to test files)")
     r.add_argument("--repo", default=".", help="git repo (default: cwd)")
     r.add_argument("--steps", type=int, help=f"step limit (default {DEFAULT_STEPS})")
     r.add_argument("--plan", action="store_true", help="plan first: read-only steps with thinking on, then execute")
+    r.add_argument("--baseline-red", action="store_true",
+                   help="the check was just seen failing on these files: skip the baseline run")
+    r.add_argument("--baseline-out", metavar="PATH",
+                   help="with --baseline-red: a file holding that failing check's output, shown to the model")
+    r.add_argument("--may-skip", action="store_true",
+                   help="one part of a split task: done on a green check is accepted with no change")
     r.add_argument("--plan-file", metavar="PATH", help="a finished plan to give the execute stage (instead of --plan)")
     r.add_argument("--plan-steps", type=int, default=8, help="step limit of the --plan stage (default 8)")
     r.add_argument("--timeout", type=_duration, help="run time limit (default 20m)")
@@ -101,6 +110,11 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--preset", help="install a triage preset (e.g. example)")
     i.add_argument("--global", dest="global_", action="store_true", help="check/provision the machine")
     i.add_argument("--repo", default=".", help="git repo (default: cwd)")
+    su = sub.add_parser("setup", help="detect the GPU, pick a VRAM tier, fetch llama-server and the model, smoke test")
+    su.add_argument("--tier", choices=["t16", "t12", "t8"], help="override the tier picked from the VRAM")
+    su.add_argument("--model", help="a named model of the tier (e.g. qwen3.6-27b), default: the pinned one")
+    su.add_argument("--dry-run", action="store_true", help="print the plan; download and start nothing")
+    su.add_argument("--json", action="store_true")
     sub.add_parser("install-instructions", help="install the agent instructions (Claude skill, Codex, Gemini)")
     vz = sub.add_parser("visualize", help="watch runs live in the terminal (for the human)")
     g = vz.add_mutually_exclusive_group()
@@ -109,7 +123,17 @@ def build_parser() -> argparse.ArgumentParser:
     vz.add_argument("--no-follow", action="store_true", help="print what is there and exit")
     vz.add_argument("--clear", action="store_true",
                     help="clear the screen before each run (while watching, c or Ctrl-L clears it any time)")
-    sub.add_parser("bench", help="agent bench on 3 fixture repos (--v1: older prompt-level bench)")
+    sub.add_parser("bench", help="agent bench on 3 fixture repos (--v1: older prompt-level bench), or "
+                                 "--suite tickets (replay of your own recorded tickets)")
+    bw = sub.add_parser("bench-watch", help="numbers of the newest ticket bench run, refreshed in place")
+    bw.add_argument("--run", metavar="ID", help="a specific run instead of following the newest")
+    bw.add_argument("--interval", type=float, default=5.0, help="seconds between refreshes (default 5)")
+    bw.add_argument("--once", action="store_true", help="print once and exit")
+    bw.add_argument("--json", action="store_true", help="one JSON line and exit")
+    sub.add_parser("lint-conventions", help="convention checks from .adin/conventions.json on files", add_help=False)
+    sub.add_parser("review", help="read-only reviewer over a diff (--conventions|--code|--flow)", add_help=False)
+    sub.add_parser("notes", help="notes add LESSON... [--repo DIR] [--run-id ID]: remember lessons for this repo",
+                   add_help=False)
     return p
 
 
@@ -217,6 +241,9 @@ def _config(a):
             cfg.protect = list(a.protect)
         if a.kind:
             cfg.kind = a.kind
+            cfg.role = ""
+        if a.allow:
+            cfg.allow = list(a.allow)
         for name, val in (("steps", a.steps), ("timeout_s", a.timeout), ("keep", a.keep), ("label", a.label)):
             if val is not None:
                 setattr(cfg, name, val)
@@ -230,7 +257,9 @@ def _config(a):
                         hints=list(a.file), protect=list(a.protect), steps=DEFAULT_STEPS if a.steps is None else a.steps,
                         timeout_s=DEFAULT_TIMEOUT_S if a.timeout is None else a.timeout, keep=bool(a.keep), label=a.label,
                         kind=a.kind or capabilities.guess_kind(a.goal), plan=bool(a.plan), plan_steps=a.plan_steps,
-                        plan_text=plan_text or "")
+                        plan_text=plan_text or "", allow=list(a.allow),
+                        baseline_red=bool(a.baseline_red), baseline_out=a.baseline_out or "",
+                        may_skip=bool(a.may_skip))
     cfg.run_id = report.new_run_id()  # always fresh: a resumed run never overwrites its source
     return cfg, None
 
@@ -245,6 +274,8 @@ def _metrics(cfg: RunConfig, run_id: str, outcome: str, run_outcome: str, queue_
         metrics.record("run", "resume" if cfg.resume_log else "run", outcome, meter, label=cfg.label,
                        extra={"run_id": run_id, "steps": res.steps if res else 0, "checks": res.checks if res else 0,
                               "repo": cfg.repo, "kind": cfg.kind, "run_outcome": run_outcome,
+                              "role": res.role if res else (cfg.role or capabilities.role_for_kind(cfg.kind)), "tier": res.tier if res else "",
+                              "cards": res.card_ids if res else [],
                               "queue_s": round(queue_s, 2), "wall_s": round(wall_s, 1), "started": started})
     except Exception:  # noqa: BLE001
         pass
@@ -470,6 +501,24 @@ def cmd_stats(a) -> int:
     return 0
 
 
+def cmd_notes(argv: list) -> int:
+    """`notes add LESSON... [--repo DIR] [--run-id ID]`: lessons for every later run in the repo (3 per call)."""
+    from . import memory
+    p = _Parser(prog=f"{CMD} notes")
+    p.add_argument("verb", choices=["add"])
+    p.add_argument("lessons", nargs="+")
+    p.add_argument("--repo", default=".")
+    p.add_argument("--run-id", default="manual")
+    p.add_argument("--json", action="store_true")
+    a = p.parse_args(argv)
+    repo = Path(a.repo).expanduser().resolve()
+    before = len(memory._read_lines(repo))
+    memory.append_lessons(repo, a.lessons, a.run_id, time.strftime("%Y-%m-%d"))
+    added = len(memory._read_lines(repo)) - before
+    print(json.dumps({"added": added}) if a.json else f"{added} note(s) added")
+    return 0
+
+
 def cmd_init(a) -> int:
     from . import init
     if a.global_:
@@ -566,6 +615,17 @@ def _on_sigterm(signum, frame):
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
+        if argv[:2] == ["bench", "--suite"] and argv[2:3] == ["tickets"]:
+            from . import bench_tickets
+            return bench_tickets.main(argv[3:])
+        if argv and argv[0] == "lint-conventions":
+            from . import lint_conventions
+            return lint_conventions.main(argv[1:])
+        if argv and argv[0] == "review":
+            from . import review
+            return review.main(argv[1:])
+        if argv and argv[0] == "notes":
+            return cmd_notes(argv[1:])
         if argv and argv[0] == "bench":
             rest = argv[1:]
             if "--v1" in rest:
@@ -593,6 +653,9 @@ def main(argv=None) -> int:
             return server.main([a.action] if a.action else ["status"])
         if a.cmd == "capabilities":
             return cmd_capabilities(a)
+        if a.cmd == "setup":
+            from . import setup
+            return setup.main(a)
         if a.cmd == "stats":
             return cmd_stats(a)
         if a.cmd == "init":
@@ -604,6 +667,9 @@ def main(argv=None) -> int:
             return 0
         if a.cmd == "visualize":
             return cmd_visualize(a)
+        if a.cmd == "bench-watch":
+            from . import bench_watch
+            return bench_watch.watch(a.run, a.interval, a.once, a.json)
         return _stub(a.cmd)
     except KeyboardInterrupt:
         _say(f"{CMD}: interrupted")

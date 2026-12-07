@@ -28,12 +28,14 @@ PLAN_SCHEMA = {
 EXAMPLE_DIFF_CHARS = 1500
 
 
-def system_prompt(check: str, protected: List[str], symbols: bool, keep_green: bool) -> str:
+def system_prompt(check: str, protected: List[str], symbols: bool, keep_green: bool,
+                  allow: Optional[List[str]] = None) -> str:
     sym = ('- symbols {"query": "Name or question"}: locate a symbol and its call paths (CodeGraph index).\n'
            if symbols else "")
     mode = ("- The check already passes at the start: make the change the goal asks for (at least one edit), "
             "and keep the check green.\n" if keep_green else "")
     ro = ", ".join(protected) if protected else "(none)"
+    only = f"- Edit and create only files matching: {', '.join(allow)}. Other paths are refused.\n" if allow else ""
     return f"""You are a careful coding agent working inside a git repository. You reach the goal by taking one \
 action per reply. Reply with one JSON object: {{"note": "<one-line reason, max 200 chars>", "action": "<name>", \
 "args": {{...}}}}.
@@ -42,19 +44,24 @@ Actions:
 - list {{"path": ".", "depth": 2}}: files under a directory.
 - grep {{"pattern": "<extended regex>", "path": ".", "glob": "*.py"}}: matching lines with line numbers \
 (path and glob are optional).
-- read {{"path": "src/a.py", "start": 1, "end": 120}}: numbered lines (at most 200 per read).
-{sym}- edit {{"path": "src/a.py", "old_str": "...", "new_str": "..."}}: replace old_str with new_str.
+- read {{"path": "src/a.py", "start": 1, "end": 120}}: numbered lines (at most 400 per read). Several whole files \
+in one step: read {{"paths": ["src/a.py", "src/b.py"]}} (at most 5, up to 1200 lines each). What you read stays in your context: do not \
+read it again.
+{sym}- edit {{"path": "src/a.py", "old_str": "...", "new_str": "..."}}: replace old_str with new_str. Several edits \
+in one step (same or other files, applied in order): edit {{"edits": [{{"path": ..., "old_str": ..., "new_str": ...}}, \
+...]}} (at most 16). Put every edit you already know into one edit action.
 - create {{"path": "src/new_file.py", "content": "..."}}: a new file (use edit for existing files).
 - check {{}}: run the check command `{check}`.
 - done {{"summary": "<one sentence on what you changed>"}}: finish.
-- ask {{"question": "..."}}: one question for the caller, only when the goal stays ambiguous after exploring.
+- ask {{"question": "..."}}: one question for the caller, only when the goal stays ambiguous after exploring and the check does not settle it. Never ask leave to do what the goal or the failing check already requires: do it.
 
 Rules:
 - Exactly one action per reply. Explore with grep/read before editing; never guess what a file contains.
 - old_str must be copied exactly from the current file (without the line-number prefix) and match exactly \
 once; add surrounding lines to make it unique. Keep edits small.
-- done is accepted only after a green check that ran after your last edit.
-{mode}- A check that is worse than the best so far rolls your edits back to that best point; you are told when.
+- done is accepted only after a green check that ran after your last edit. A green check after your change \
+ends the run by itself.
+{mode}{only}- A check that is worse than the best so far rolls your edits back to that best point; you are told when.
 - The same failure on three checks in a row ends the run, so change approach instead of repeating yourself.
 - Read-only (the check reads them; change the code, not these): {ro}.
 - Secrets are denied for read and write: .git/, .env* (except .env.example), *.pem, *.key, id_rsa*, \
@@ -71,7 +78,8 @@ You may only look, not change anything. Take one action per reply. Reply with on
 Actions:
 - list {{"path": ".", "depth": 2}}: files under a directory.
 - grep {{"pattern": "<extended regex>", "path": ".", "glob": "*.py"}}: matching lines with line numbers.
-- read {{"path": "src/a.py", "start": 1, "end": 120}}: numbered lines (at most 200 per read).
+- read {{"path": "src/a.py", "start": 1, "end": 120}}: numbered lines (at most 400 per read); \
+read {{"paths": ["src/a.py", "src/b.py"]}} reads up to 5 whole files (up to 1200 lines each) in one step.
 {sym}- plan {{"plan": "<the plan>", "files": ["path", ...]}}: finish planning.
 
 The plan (at most 2000 characters) says: which files to create or change, the steps in order, the cases or \
@@ -82,6 +90,8 @@ Rules:
 - You have at most {steps} steps; send plan by then. Do not read the same lines twice.
 - Think briefly. Do not work out expected values or outputs by hand: the second stage writes the code, runs \
 the check `{check}`, and reads the real values from its output.
+- Each step shows the end of your earlier reasoning: continue from it. Do not restate the task, recap the files \
+you read, or list what you found so far; think only about the next action.
 - Secrets are denied: .git/, .env* (except .env.example), *.pem, *.key, credentials*, and .adin/deny globs."""
     if decompose:
         out += f"""
@@ -93,6 +103,11 @@ command that fails before the chunk and passes after; use the task's check if no
 when the check already passes before the chunk, e.g. a rename), "depends_on" (numbers of earlier chunks it needs, \
 counting from 1). Put the chunks in args.chunks of the plan action; args.plan is a one-paragraph overview."""
     return out
+
+
+def baseline_block(head: str, digest: str) -> str:
+    return ("# The check fails now (before any edit): start from these failures; "
+            "where they and the task text disagree, the check decides\n" + f"{head}\n{digest}".rstrip())
 
 
 def plan_block(plan: str) -> str:
@@ -109,10 +124,12 @@ def goal_block(goal: str, resume_log: Optional[List[str]], answer: Optional[str]
     return out
 
 
-def memory_block(notes: str, examples: List[dict]) -> str:
+def memory_block(notes: str, examples: List[dict], lessons: str = "") -> str:
     parts = []
     if notes:
         parts.append(f"Notes from earlier runs in this repo:\n{notes}")
+    if lessons:
+        parts.append(lessons)
     for ex in examples:
         diff = ex.get("diff", "")
         if len(diff) > EXAMPLE_DIFF_CHARS:

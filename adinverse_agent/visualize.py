@@ -43,10 +43,15 @@ def _action_title(action: str, args: dict) -> str:
         extra = f', glob="{a["glob"]}"' if a.get("glob") else ""
         extra += f", path={a['path']}" if a.get("path") not in (None, ".") else ""
         return f'{name}("{a.get("pattern", "")}"{extra})'
+    if action == "read" and isinstance(a.get("paths"), list):
+        return f"{name}({', '.join(str(p) for p in a['paths'])})"
     if action == "read":
         end = a.get("end")
         span = f":{a.get('start', 1)}-{end}" if end else (f":{a['start']}-" if a.get("start") else "")
         return f"{name}({a.get('path', '')}{span})"
+    if action == "edit" and isinstance(a.get("edits"), list):
+        paths = list(dict.fromkeys(str(e.get("path", "")) for e in a["edits"] if isinstance(e, dict)))
+        return f"{name}({', '.join(paths)} · {len(a['edits'])} edits)"
     if action in ("edit", "create"):
         return f"{name}({a.get('path', '')})"
     if action == "symbols":
@@ -117,13 +122,15 @@ def render_event(ev: dict, color: bool, width: int, elapsed=None) -> str:
         label = ev.get("label") or ev.get("kind") or "run"
         out.append(style.header(model_name(), label, ev.get("repo", ""), p).lstrip("\n"))
         out += _box(ev, p, width)
+        if ev.get("role") or ev.get("tier"):
+            out.append(f"  {p.DIM}role {ev.get('role') or '?'} · tier {ev.get('tier') or '?'}{p.X}")
     elif t == "queued":
         out.append(f"{p.Y}⧗ queued: position {ev.get('position', '?')}, waiting up to {ev.get('wait_s', '?')}s for the "
                    f"GPU{p.X}")
     elif t == "server_starting":
-        out.append(f"{p.ORANGE}✻{p.X} {p.DIM}starting the model server…{p.X}")
+        out.append(f"{p.ORANGE}◌{p.X} {p.DIM}starting the model server…{p.X}")
     elif t == "thinking":
-        out.append(f"{p.ORANGE}✻{p.X} {p.IT}Thinking…{f' ({int(elapsed)}s)' if elapsed is not None else ''}{p.X}")
+        out.append(f"{p.ORANGE}◌{p.X} {p.IT}Thinking…{f' ({int(elapsed)}s)' if elapsed is not None else ''}{p.X}")
     elif t == "stream":
         for ln in style.wrap_text(ev.get("text", ""), max(10, width - 6)):
             out.append(f"{p.DIM}{p.IT}    {ln}{p.X}")
@@ -133,7 +140,7 @@ def render_event(ev: dict, color: bool, width: int, elapsed=None) -> str:
             return ""
         out.append(f"{p.B}⏺{p.X} {p.B}{_fit(_action_title(action, ev.get('args') or {}), width - 2)}{p.X}")
         if ev.get("note"):
-            out.append(f"{p.DIM}  ✻ \"{_fit(ev['note'], width - 6)}\"{p.X}")
+            out.append(f"{p.DIM}  ◌ \"{_fit(ev['note'], width - 6)}\"{p.X}")
     elif t == "result":
         action, ok = ev.get("action"), ev.get("ok")
         if action in ("check", "ask"):
@@ -192,6 +199,8 @@ def render_event(ev: dict, color: bool, width: int, elapsed=None) -> str:
         out.append(f"{c}{p.B}⏺ Done — {label}{p.X} {p.DIM}({stats}){p.X}")
         saved = f"lessons saved: {int(ev.get('lessons') or 0)}" + (" · example saved" if ev.get("example_saved") else "")
         out.append(f"  {p.DIM}⎿  {saved}{p.X}")
+        if ev.get("cards"):
+            out.append(f"  {p.DIM}⎿  rule cards: {', '.join(map(str, ev['cards']))}{p.X}")
     return "\n".join(out)
 
 
@@ -207,7 +216,7 @@ def status_line(state: dict, color: bool) -> str:
     if state.get("elapsed") is not None:
         parts.append(f"{int(state['elapsed'])}s")
     parts.append(f"queue {state.get('queue', 0)}")
-    return f"{p.ORANGE}✻{p.X} {p.DIM}{' · '.join(parts)}{p.X}"
+    return f"{p.ORANGE}◌{p.X} {p.DIM}{' · '.join(parts)}{p.X}"
 
 
 class _Screen:
@@ -240,7 +249,7 @@ class _Screen:
                 p = style.Palette(self.color)
                 verb, path = self.writing
                 size = f"{len(self.seg) / 1000:.1f}k chars"
-                lines.append(_fit(f"{p.ORANGE}✻{p.X} {p.IT}{verb} {path}… ({int(elapsed)}s · {size}){p.X}",
+                lines.append(_fit(f"{p.ORANGE}◌{p.X} {p.IT}{verb} {path}… ({int(elapsed)}s · {size}){p.X}",
                                   self.width + len(p.ORANGE) + len(p.X) * 2 + len(p.IT)))
             else:
                 lines.append(render_event({"type": "thinking"}, self.color, self.width, elapsed=elapsed))

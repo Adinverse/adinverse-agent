@@ -244,14 +244,42 @@ def apply_edits(repo: str, edits: list, allowed: set, view: View, regions: Optio
 
 
 FAIL_LINE = re.compile(r"^\s*(--- FAIL|FAIL:|FAILED|✗)", re.M)
+# vitest/jest, with or without a workspace project tag (`FAIL  |unit| src/a.test.ts > suite > name`)
+VITEST_TESTS = re.compile(r"^\s*Tests\s+(\d+) failed", re.M)
+VITEST_FAIL = re.compile(r"^\s*FAIL\s+(?:\|[^|\s]+\|\s+)?\S+\s+>\s", re.M)
+# a test file that failed to load: `FAIL  |unit| src/a.test.ts [ src/a.test.ts ]`
+VITEST_BROKEN = re.compile(r"^\s*FAIL\s+(?:\|[^|\s]+\|\s+)?(\S+)\s+\[\s*\1\s*\]", re.M)
+LINT_PROBLEMS = re.compile(r"^\s*✖ (\d+) problems?", re.M)
+TSC_ERROR = re.compile(r"error TS\d+", re.M)
+BROKEN_WEIGHT = 1000  # one test file that does not load counts as worse than any number of failing tests
+
+
+def failure_counts(output: str) -> dict:
+    """What a red check shows: failing tests, test files that did not load, lint problems, type errors."""
+    vt = sum(int(n) for n in VITEST_TESTS.findall(output)) or len(VITEST_FAIL.findall(output))
+    return {"tests": len(FAIL_LINE.findall(output)) + vt,
+            "broken": len(set(VITEST_BROKEN.findall(output))),
+            "lint": sum(int(n) for n in LINT_PROBLEMS.findall(output)),
+            "types": len(TSC_ERROR.findall(output))}
 
 
 def failure_score(ok: bool, output: str) -> float:
-    """0 when green; else the number of failing test lines; inf when nothing ran (build/compile error)."""
+    """0 when green; else broken test files (weighted) + failing tests + lint problems + type errors; inf when
+    nothing countable ran (build/compile error)."""
     if ok:
         return 0
-    n = len(FAIL_LINE.findall(output))
+    c = failure_counts(output)
+    n = BROKEN_WEIGHT * c["broken"] + c["tests"] + c["lint"] + c["types"]
     return n if n else math.inf
+
+
+def describe_failures(output: str) -> str:
+    c = failure_counts(output)
+    parts = ([f"{c['broken']} test file(s) failed to load"] if c["broken"] else []) + \
+            ([f"{c['tests']} test(s) failed"] if c["tests"] else []) + \
+            ([f"{c['lint']} lint problem(s)"] if c["lint"] else []) + \
+            ([f"{c['types']} type error(s)"] if c["types"] else [])
+    return ", ".join(parts)
 
 
 def snapshot(repo: str, files) -> dict:

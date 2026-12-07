@@ -175,7 +175,7 @@ class View:
 
     def thinking_start(self):
         if not self.quiet:
-            self._print(f"\n{self.ORANGE}✻{self.X} {self.IT}Thinking…{self.X}\n{self.DIM}{self.IT}    ", end="", flush=True)
+            self._print(f"\n{self.ORANGE}◌{self.X} {self.IT}Thinking…{self.X}\n{self.DIM}{self.IT}    ", end="", flush=True)
             self.col = 0
 
     def thinking(self, text):

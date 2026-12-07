@@ -1,0 +1,55 @@
+# VRAM tiers for `adin setup`. The ticket bench confirms or replaces the t12 and t8 models.
+# A model with an empty `file` is not pinned yet. An empty `hf_repo` means no download source is pinned.
+
+[t16]
+min_vram_mb = 16000
+ctx = 49152
+card_budget = 6000
+roles_on = ["unit-test", "code", "convention-review", "code-review", "flow-review"]
+
+[t16.model]
+name = "qwen3.8-27b"
+hf_repo = "unsloth/Qwen3.8-27B-GGUF"
+file = "Qwen3.8-27B-UD-Q3_K_XL.gguf"
+sha256 = "7b20f0679da6f5c6ec7971e241630f44fe1e123e5c99bfea90c433268b355723"
+size_bytes = 13146393504
+server_flags = ["-np", "1", "-ctk", "q4_0", "-ctv", "q4_0"]
+
+# Named alternative, selected with `setup --model qwen3.6-27b` (the file is already on disk, no download source).
+[t16.alternatives.qwen3_6]
+name = "qwen3.6-27b"
+hf_repo = ""
+file = "Qwen3.6-27B-Q3_K_M.gguf"
+sha256 = ""
+size_bytes = 0
+server_flags = ["-np", "1", "-ctk", "q4_0", "-ctv", "q4_0"]
+
+[t12]
+min_vram_mb = 12000
+ctx = 32768
+card_budget = 4000
+roles_on = ["unit-test", "code", "convention-review"]
+
+# Candidate only, not pinned: Qwen3.8-27B-UD-IQ3_XXS.gguf, 10934860704 bytes,
+# sha256 c0b7c3038681ed2e3040456c1dd45f9858b6c2290bed172c70388a94874f3eee
+[t12.model]
+name = ""
+hf_repo = ""
+file = ""
+sha256 = ""
+size_bytes = 0
+server_flags = []
+
+[t8]
+min_vram_mb = 8000
+ctx = 16384
+card_budget = 2000
+roles_on = ["unit-test", "code"]
+
+[t8.model]
+name = ""
+hf_repo = ""
+file = ""
+sha256 = ""
+size_bytes = 0
+server_flags = []

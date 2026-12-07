@@ -335,11 +335,11 @@ class CtxTokensTest(unittest.TestCase):
         from unittest import mock
         from adinverse_agent import paths, server
         with mock.patch.dict(os.environ, {"ADIN_PROFILE": "mtp", "ADIN_CTX": "", "ADIN_MODEL": "", "ADIN_SERVER_ARGS": ""}):
-            self.assertEqual(paths.ctx_tokens(), 24576)
+            self.assertEqual(paths.ctx_tokens(), 49152)
             cmd = server.build_cmd()
             s = " ".join(cmd)
-            self.assertEqual(cmd[cmd.index("-c") + 1], "24576")
-            self.assertIn("qwen3.6-27b-mtp/", s)
+            self.assertEqual(cmd[cmd.index("-c") + 1], "49152")
+            self.assertIn("qwen3.8-27b/", s)
             self.assertIn("--spec-type draft-mtp --spec-draft-n-max 2", s)
         with mock.patch.dict(os.environ, {"ADIN_PROFILE": "mtp", "ADIN_CTX": "32768"}):
             self.assertEqual(paths.ctx_tokens(), 32768)

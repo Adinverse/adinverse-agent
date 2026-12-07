@@ -56,15 +56,37 @@ class RestoreIncomplete(Exception):
         self.paths = sorted(errors)
 
 
+def path_allowed(rel: str, allow: List[str]) -> bool:
+    """True when `allow` is empty or a glob matches `rel` (`**/` also matches zero directories)."""
+    if not allow:
+        return True
+    rel = rel.replace("\\", "/")
+    return any(fnmatchcase(rel, g) or ("**/" in g and fnmatchcase(rel, g.replace("**/", ""))) for g in allow)
+
+
+_TEST_NAME = re.compile(r"\.(test|spec)\.|_(test|spec)\.|^test_|^tests?\.py$|^conftest\.py$")
+_TEST_PARTS = {"__tests__", "__mocks__", "__fixtures__", "test", "tests", "spec", "specs", "fixtures"}
+
+
 def is_test_path(rel: str) -> bool:
-    low = rel.lower()
-    name = low.rsplit("/", 1)[-1]
-    return "test" in name or "spec" in name or "__tests__/" in low or low.startswith("__tests__")
+    """A test file or test support: `.test.`/`.spec.` style names, Go `_test`, pytest `test_`, or anything under a
+    test directory (`__tests__/`, `src/test/`, `tests/`, `fixtures/`, ...). A domain word in a name is not enough:
+    `test-table-section.tsx` or `lib/latest-tests/` is product code."""
+    parts = rel.lower().replace("\\", "/").split("/")
+    name = rel.replace("\\", "/").rsplit("/", 1)[-1]
+    return bool(_TEST_NAME.search(name.lower())) or name.endswith(("Test.java", "Test.kt", "Tests.cs")) or \
+        any(part in _TEST_PARTS for part in parts[:-1])
 
 
 # Tokens after these name a working directory, not test inputs: protecting `web` in `cd web && npm test` would make
 # the whole package read-only.
 _CWD_FLAGS = {"cd", "pushd", "-C", "--prefix", "--cwd", "--dir", "--rootdir", "--root", "--workdir"}
+
+
+# Linters and formatters: in `vitest run a.test.ts && eslint a.ts`, a.ts is the code to fix, so it stays editable.
+LINTERS = frozenset({"eslint", "prettier", "tsc", "biome", "stylelint", "ruff", "flake8", "pylint", "black", "isort",
+                     "mypy", "gofmt", "golangci-lint", "go-vet", "rubocop", "clippy"})
+_SEPARATORS = frozenset({"&&", "||", ";", "|"})
 
 
 def protected_from_check(check: str, repo: Path, cwd=None) -> set:
@@ -90,15 +112,31 @@ def protected_from_check(check: str, repo: Path, cwd=None) -> set:
         if os.path.isfile(real) or (os.path.isdir(real) and _test_dir(rel)):
             out.add(rel)
 
-    skip = False
+    def move(where: str) -> None:  # `pnpm --dir app ...` / `cd app && ...`: later tokens resolve there
+        nonlocal base
+        nxt = os.path.realpath(where if os.path.isabs(where) else os.path.join(base, where))
+        if (nxt == root or nxt.startswith(root + os.sep)) and os.path.isdir(nxt):
+            base = nxt
+
+    skip = lint = False
     for tok in tokens:
         if skip:
             skip = False
+            move(tok)
+            continue
+        if tok in _SEPARATORS:
+            lint = False
+            continue
+        if os.path.basename(tok) in LINTERS:
+            lint = True  # the files after a linter are what it fixes, not what the check reads
             continue
         if tok in _CWD_FLAGS:
             skip = True
             continue
         if tok.split("=", 1)[0] in _CWD_FLAGS:
+            move(tok.split("=", 1)[1])
+            continue
+        if lint:
             continue
         for cand in (tok, tok.split("=", 1)[1] if "=" in tok else None):
             if not cand:
@@ -219,7 +257,8 @@ def _write(path: Path, data: bytes, mode: Optional[int] = None) -> None:
 
 
 class Workspace:
-    def __init__(self, repo: Path, protected: set, deny_extra: list):
+    def __init__(self, repo: Path, protected: set, deny_extra: list, allow: Optional[List[str]] = None):
+        self.allow = list(allow or [])  # edits and creates only where a glob matches; empty = anywhere
         self.root = Path(os.path.realpath(repo))
         # Each entry is kept both as given (normalised) and as its realpath, so a protected symlink also protects
         # its target; a directory protects everything under it.
@@ -294,6 +333,9 @@ class Workspace:
             raise Denied(f"denied: {rel} is under {gen}/ (generated or vendored code); edit the source instead")
         if self._is_protected(key) or self._is_protected(os.path.normpath(rel)):
             raise EditRejected(f"protected: {key} is read by the check (or --protect); change the code, not it")
+        if not path_allowed(key, self.allow):
+            raise EditRejected(f"not allowed: {key} is outside this run's allowed paths ({', '.join(self.allow)}); "
+                               "edit only files that match")
         return path, key
 
     # ---- read-only tools ---------------------------------------------------------------------------------------
@@ -359,7 +401,7 @@ class Workspace:
         more = len(hits) - cap
         return "\n".join(hits[:cap] + ([f"… {more} more (narrow the pattern, path or glob)"] if more > 0 else []))
 
-    def read(self, path: str, start: int = 1, end: Optional[int] = None, cap: int = 200) -> str:
+    def read(self, path: str, start: int = 1, end: Optional[int] = None, cap: int = 400) -> str:
         p = self.resolve(path)
         if p.is_dir():
             return f"is a directory: {path} (use list)"

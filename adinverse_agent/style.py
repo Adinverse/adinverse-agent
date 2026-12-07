@@ -46,7 +46,7 @@ def wrap(text: str, width: int, p) -> list:
 
 
 def header(model: str, label: str, rel: str, p) -> str:
-    return f"\n{p.B}{p.ORANGE}✻ {model}{p.X} {p.DIM}· adin · {label} · {rel}{p.X}"
+    return f"\n{p.B}{p.ORANGE}◌ {model}{p.X} {p.DIM}· adin · {label} · {rel}{p.X}"
 
 
 def wrap_text(text: str, width: int) -> list:

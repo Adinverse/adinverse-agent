@@ -46,6 +46,8 @@ KEEP = [re.compile(p) for p in (
     r"^\s*(Test Files|Tests)\s+\d+ failed",
     r"^\s*✖ \d+ problems?",
     r"npm ERR!",
+    r"No files matching the pattern",     # eslint fatal: a linted file does not exist
+    r"^Oops! Something went wrong",
 )]
 GO_FRAME = re.compile(rf"^\s+(/\S+|{SRC}):\d+( \+0x[0-9a-f]+)?\s*$")
 STDLIB = re.compile(r"/go/src/|/usr/local/go/|/pkg/mod/|/node_modules/")
@@ -90,6 +92,35 @@ def _collapse(lines, keep=2, min_run=4):
         run = j - i
         out += lines[i:j] if run < min_run else lines[i:i + keep] + [f"    … ({run - keep} similar lines)"]
         i = j
+    return out
+
+
+LOAD_ERROR = re.compile(
+    r"Failed to resolve import|Cannot find module|Module not found|Failed to load url|does not provide an export|"
+    r"SyntaxError|Transform failed|is not exported by|No matching export|error TS\d+")
+RESOLVE = re.compile(r'Failed to resolve import "([^"]+)" from "([^"]+)"')
+LOAD_CAP = 1200
+
+
+def load_errors(text: str, cap: int = LOAD_CAP) -> list:
+    """Lines saying a test file could not even load (a missing module, a bad import, a syntax error), each
+    with the FAIL header just before it. A runner prints these first, so a tail of its output cuts them off."""
+    lines, out, seen, used = text.splitlines(), [], set(), 0
+    for i, ln in enumerate(lines):
+        if not LOAD_ERROR.search(ln):
+            continue
+        msg = ln.strip()
+        key = re.sub(r'from "[^"]+"', "", msg)
+        if key in seen:
+            continue
+        seen.add(key)
+        head = lines[i - 1].strip() if i and lines[i - 1].lstrip().startswith("FAIL") else ""
+        block = [x for x in (head, msg) if x]
+        cost = sum(len(x) + 1 for x in block)
+        if used + cost > cap:
+            break
+        out += block
+        used += cost
     return out
 
 
@@ -142,7 +173,7 @@ def filter_noise(text: str, max_lines: int = MAX_LINES) -> str:
 def failing_tests(text: str):
     go = re.findall(r"--- FAIL: (\S+)", text)
     leaves = [t for t in go if not any(o.startswith(t + "/") for o in go)]
-    vi = [m.strip() for m in re.findall(r"^\s*FAIL\s+(\S+\s+>\s.+)$", text, re.M)]
+    vi = [m.strip() for m in re.findall(r"^\s*FAIL\s+(?:\|[^|\s]+\|\s+)?(\S+\s+>\s.+)$", text, re.M)]
     out = []
     for t in leaves + vi:
         if t not in out:

@@ -42,7 +42,11 @@ yourself. Hand the whole thing to the harness as a background command and do oth
 
 ```
 adin-harness run "<task>" --check "<cmd>" --brief @<file> [--repo DIR] [--json]
+adin-harness run "<feature>" --plan plan.md --check "<final cmd>" [--repo DIR] [--json]   chunks from a plan's tasks
 ```
+
+With `--plan` the chunks are the plan's tasks (their `Create:`/`Modify:`/`Test:` files), each built test first, then
+code, and reviewed at the end. The project's `.adin/harness.json` says how: layers, scoped test and lint commands.
 
 - exit 0: merge or cherry-pick the printed `branch:`.
 - exit 1: fix the ✗ chunk (or finish everything in `remaining:`), commit in the `worktree:` path from the report, then
@@ -61,7 +65,7 @@ Keep `adin run` for single edits.
 
 ```
 adin run "<goal>" --check "<cmd>" --brief "<facts>" [--file PATH ...] [--protect PATH ...] [--repo DIR]
-         [--kind {fix,add-test,rename,i18n,repeated-edit,other}] [--label L]
+         [--kind {fix,add-test,feature-chunk,rename,i18n,repeated-edit,other}] [--allow GLOB ...] [--label L]
          [--plan [--plan-steps 8]] [--steps 30] [--timeout 20m] [--wait 30m] [--keep] [--json] [--resume ID --answer TEXT]
 adin capabilities [--json]      what you can delegate, track record, live status
 adin triage TICKET.md --repo DIR  ticket verdict: local (delegate with adin run) or claude
@@ -69,7 +73,29 @@ adin init [--learn] [--preset NAME]   once per repo: notes, check commands; `adi
 adin visualize [--last|--run ID]      the human's live view of a run (you never need it)
 adin digest --cmd "<cmd>" [--repo DIR]   shrink a command's output
 adin explore "<question>" --repo DIR     answer a question about a repo
+adin lint-conventions FILE... [--repo DIR] [--json]   the project's own rule checks (.adin/conventions.json), no model
+adin review --conventions|--code|--flow --diff FILE|- [--ac FILE] [--qa-flow FILE] [--repo DIR] [--max 10] [--all-severities] --json
 ```
 
-Pass `--kind` so the track record stays right. The model cannot edit the files named in `--check` or `--protect`, nor secrets (`.env*`, keys). Edits to test
+Pass `--kind` so the track record stays right. `--kind add-test` runs the unit-test executor: it may only edit or create
+test files (`*.test.ts`, `*.test.tsx`, `__tests__/`). `--kind feature-chunk` is `fix` for one planned chunk of a feature:
+pass `--allow <glob>` (repeatable) for the files that chunk may touch, and edits elsewhere are refused. Rule cards
+(`<repo>/.adin/cards/`, when the project has them) for the files you hint with `--file` (and the ones the model opens)
+are injected into the model's system prompt automatically; do not paste rules into `--brief`. The model cannot edit the
+files named in `--check` or `--protect`, nor secrets (`.env*`, keys). Edits to test
 files are flagged in the report; check them. Per-repo notes live in `<repo>/.adin/`.
+
+## Reviewing a diff
+
+Before you open a PR, `git diff main... | adin review --conventions --diff - --repo . --json` (and `--code`).
+Both are read-only. Output: `{role, tier, findings, dropped, lint_findings}`; each finding is
+`{rule_id?, file, line, severity, claim, evidence}` on a changed line, `important` only (add `--all-severities` for nits),
+at most `--max`. `--conventions` runs `lint-conventions` first (its findings are in the list), then the model adds only
+what the script cannot see.
+
+- Findings are hints: check each against the code, fix the real ones, ignore the rest. Never treat a clean review as proof.
+- `--flow --ac ac.md [--qa-flow file]` compares the diff with the acceptance criteria. Output has `"advisory": true`:
+  a pre-filter, never a gate.
+- `adin lint-conventions src/... --json` alone costs no GPU: use it on any file you wrote.
+- Exit codes: 0 done (findings or not), 2 server down, 5 GPU busy, 4 bad args or the role is off for this tier
+  (t8 has no reviewers, t12 only `--conventions`). On 2, 4 or 5 review it yourself.

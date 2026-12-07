@@ -43,7 +43,8 @@ def save_run(run_id: str, cfg: RunConfig, res: RunResult) -> Path:
             "steps": res.steps, "plan_steps": res.plan_steps, "checks": res.checks, "seconds": res.seconds,
             "files": [list(f) for f in res.files],
             "check_summary": res.check_summary, "model_summary": res.model_summary, "question": res.question,
-            "test_edits": res.test_edits, "unrestored": res.unrestored, "log": res.log}
+            "test_edits": res.test_edits, "unrestored": res.unrestored, "log": res.log,
+            "role": res.role, "tier": res.tier, "cards": res.card_ids}
     (d / "run.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
     (d / "diff").write_text(res.diff or "", encoding="utf-8")
     (d / "log.txt").write_text("\n".join(res.log) + "\n", encoding="utf-8")
@@ -183,6 +184,6 @@ def render_json(run_id: str, res: RunResult) -> str:
         "check_detail": res.check_summary, "summary": res.model_summary, "question": res.question,
         "diff_path": str(_dir(run_id) / "diff"), "test_edits": res.test_edits,
         "brief_tokens": res.brief_tokens, "brief_cut": res.brief_cut, "unrestored": res.unrestored,
-        "unrestored_why": res.unrestored_why,
+        "unrestored_why": res.unrestored_why, "role": res.role, "tier": res.tier, "cards": res.card_ids,
         "restored": res.outcome != "green" and not res.kept and not res.unrestored,
     }, ensure_ascii=False)

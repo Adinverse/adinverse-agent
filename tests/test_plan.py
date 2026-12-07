@@ -18,9 +18,10 @@ class PlanFake(ta.Fake):
     """Fake that also records the thinking flag of each call."""
 
     def __call__(self, system, user, schema, max_tokens=4096, temperature=0.0, on_delta=None, thinking=False):
-        out = super().__call__(system, user, schema, max_tokens, temperature, on_delta)
-        self.calls[-1].update(thinking=thinking, max_tokens=max_tokens)
-        return out
+        try:
+            return super().__call__(system, user, schema, max_tokens, temperature, on_delta)
+        finally:
+            self.calls[-1].update(thinking=thinking, max_tokens=max_tokens)
 
     def plan_calls(self):
         return [c for c in self.calls if c["schema"] is prompts.PLAN_SCHEMA]
@@ -34,7 +35,7 @@ class PlanStageTest(unittest.TestCase):
         rec = Recorder()
         res = agent.run(self.cfg(plan=True), ask=fake, events=rec)
         self.assertEqual(res.outcome, "green")
-        self.assertEqual((res.plan_steps, res.steps), (2, 3))
+        self.assertEqual((res.plan_steps, res.steps), (2, 2))
         plan_calls, exec_calls = fake.plan_calls(), fake.agent_calls()
         self.assertEqual(len(plan_calls), 2)
         self.assertTrue(all(c["thinking"] for c in plan_calls))
@@ -71,17 +72,52 @@ class PlanStageTest(unittest.TestCase):
         fake = PlanFake([GREP, READ, GREEN_EDIT, CHECK, DONE])
         res = agent.run(self.cfg(plan=True, plan_steps=2), ask=fake)
         self.assertEqual(res.outcome, "green")
-        self.assertEqual((res.plan_steps, res.steps), (2, 3))
+        self.assertEqual((res.plan_steps, res.steps), (2, 2))
         first = fake.agent_calls()[0]["user"]
         self.assertIn("No plan was finished", first)
         self.assertIn("grep 'def total'", first)
 
-    def test_bad_output_in_plan_costs_a_step(self):
+    def test_plan_reasoning_is_fed_back_with_the_step(self):
+        thoughts = iter(["I should look for total first.", "x" * 3000 + " found it in calc.py"])
+
+        def thinking_fake(item):
+            def step():
+                client.LAST_REASONING[0] = next(thoughts)
+                return item
+            return step
+        fake = PlanFake([thinking_fake(GREP), thinking_fake(READ), PLAN, GREEN_EDIT, CHECK, DONE])
+        agent.run(self.cfg(plan=True), ask=fake)
+        second, third = fake.plan_calls()[1]["user"], fake.plan_calls()[2]["user"]
+        self.assertIn("continue from it, do not restate it", second)
+        self.assertIn("I should look for total first.", second)
+        self.assertIn("found it in calc.py", third)
+        self.assertNotIn("x" * (agent.PLAN_THOUGHT_CHARS + 1), third)  # only the tail
+        self.assertLess(third.index("    1| def total"), third.index("found it in calc.py"))
+        self.assertIn("Do not restate the task", fake.plan_calls()[0]["system"])
+
+    def test_plan_step_without_reasoning_has_no_thought_block(self):
+        fake = PlanFake([GREP, PLAN, GREEN_EDIT, CHECK, DONE])
+        client.LAST_REASONING[0] = "stale from an earlier call"
+        agent.run(self.cfg(plan=True), ask=fake)
+        self.assertNotIn("stale from an earlier call", fake.plan_calls()[1]["user"])
+
+    def test_bad_output_after_thinking_retries_the_step_without_thinking(self):
         fake = PlanFake([BadOutput("empty"), PLAN, GREEN_EDIT, CHECK, DONE])
+        rec = Recorder()
+        res = agent.run(self.cfg(plan=True), ask=fake, events=rec)
+        self.assertEqual(res.outcome, "green")
+        self.assertEqual(res.plan_steps, 1)
+        first, retry = fake.plan_calls()[:2]
+        self.assertEqual((first["thinking"], retry["thinking"]), (True, False))
+        self.assertEqual(first["user"], retry["user"])
+        self.assertEqual([d["n"] for t, d in rec.events if t == "plan_retry"], [1])
+
+    def test_bad_output_twice_costs_a_step(self):
+        fake = PlanFake([BadOutput("empty"), BadOutput("again"), PLAN, GREEN_EDIT, CHECK, DONE])
         res = agent.run(self.cfg(plan=True), ask=fake)
         self.assertEqual(res.outcome, "green")
         self.assertEqual(res.plan_steps, 2)
-        self.assertIn("think less", fake.plan_calls()[1]["user"])
+        self.assertIn("think less", fake.plan_calls()[2]["user"])
 
     def test_empty_plan_is_rejected(self):
         empty = {"action": "plan", "note": "x", "args": {"plan": "  "}}
@@ -102,7 +138,7 @@ class PlanStageTest(unittest.TestCase):
     def test_report_names_plan_steps(self):
         fake = PlanFake([PLAN, GREEN_EDIT, CHECK, DONE])
         res = agent.run(self.cfg(plan=True), ask=fake)
-        self.assertIn("3 steps + 1 plan", report.render_text("test-run", res))
+        self.assertIn("2 steps + 1 plan", report.render_text("test-run", res))
 
 
 class PlanRenderTest(unittest.TestCase):

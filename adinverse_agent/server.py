@@ -34,7 +34,8 @@ def _port() -> int:
 
 def build_cmd(profile: str = "", model: str = "", llama: str = "", port: int = 8090, extra: str = "") -> list[str]:
     """llama-server argv. Default qwen27b: one 48k slot, q4 KV cache (fits 16 GB). mtp: the same model with its
-    multi-token-prediction head, ~2x faster decode but only 24k fits. gpt-oss kept as the alternative."""
+    multi-token-prediction head, ~2x faster decode. gpt-oss kept as the alternative."""
+    setup = paths.read_setup() if not (profile or paths.env("PROFILE")) else {}
     profile = profile or paths.env("PROFILE", "qwen27b")
     home = Path.home()
     if profile == "gpt-oss":
@@ -43,14 +44,18 @@ def build_cmd(profile: str = "", model: str = "", llama: str = "", port: int = 8
         dflt_model = home / "models/qwen3.6-27b/Qwen3.6-27B-Q3_K_M.gguf"
         flags = ["-c", str(paths.ctx_tokens()), "-np", "1", "-ctk", "q4_0", "-ctv", "q4_0"]
         if profile == "mtp":  # needs an MTP GGUF; draft 3 or a bigger -ub runs out of VRAM on 16 GB
-            dflt_model = home / "models/qwen3.6-27b-mtp/Qwen3.6-27B-Q3_K_M.gguf"
+            dflt_model = home / "models/qwen3.8-27b/Qwen3.8-27B-UD-Q3_K_XL.gguf"
             flags += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "-ctkd", "q4_0", "-ctvd", "q4_0",
                       "-ub", "256"]
     else:
         raise ServerDown(f"unknown profile {profile!r} (qwen27b | mtp | gpt-oss)")
-    if (slots := paths.env("SLOTS")):
+    if setup.get("model"):  # `adin setup` result: the tier's model and flags (env still wins below)
+        dflt_model = setup["model"]
+        if isinstance(setup.get("server_flags"), list) and setup["server_flags"]:
+            flags = ["-c", str(paths.ctx_tokens()), *map(str, setup["server_flags"])]
+    if (slots := paths.env("SLOTS")) and "-np" in flags:
         flags[flags.index("-np") + 1] = slots
-    return [llama or paths.env("LLAMA_SERVER") or os.environ.get("LLAMA_SERVER")
+    return [llama or paths.env("LLAMA_SERVER") or os.environ.get("LLAMA_SERVER") or setup.get("llama_server")
             or str(home / "llama.cpp/build/bin/llama-server"),
             "-m", model or paths.env("MODEL", str(dflt_model)),
             "-ngl", "99", *flags, "-fa", "on", "--jinja", *shlex.split(extra or paths.env("SERVER_ARGS")),
