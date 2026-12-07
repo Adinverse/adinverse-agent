@@ -25,7 +25,76 @@ Exit codes: 0 green, 1 red (files restored), 2 server down/no GPU room, 3 the mo
 - Data lives in `~/.local/share/adinverse-agent/` (override `ADIN_HOME`); per-repo notes in `<repo>/.adin/`.
 - Renamed from local-executor: the old `LE_*` / `LOCAL_EXECUTOR_*` env vars, `~/.local/share/local-executor/` (moved once, when nothing holds it) and `<repo>/.local-executor/` (read while `.adin/` is absent) still work.
 
-## Bench
+## Setup and tiers
+
+`adin setup [--tier t16|t12|t8] [--model NAME] [--dry-run] [--json]` finds the NVIDIA GPU, picks a VRAM tier
+(`adinverse_agent/tiers.toml`: t16 from 16 GB, t12 from 12 GB, t8 from 8 GB), downloads llama-server (or uses
+`ADIN_LLAMA_SERVER`) and the tier's GGUF into `~/.local/share/adinverse-agent/`, writes `setup.json`, then starts
+the server once for a smoke prompt. `--dry-run` only prints the plan. Env vars (`ADIN_MODEL`, `ADIN_CTX`,
+`ADIN_LLAMA_SERVER`, `ADIN_TIER`) still win over `setup.json`. A tier without a pinned model needs `ADIN_MODEL` set to
+a GGUF path. `adin capabilities` shows the active tier, which roles are on and the ticket bench rates.
+
+| Tier | VRAM | Context | Rule-card budget | Roles on |
+|------|------|---------|------------------|----------|
+| t16 | 16 GB+ | 48k | 6000 tokens | unit-test, code, convention-review, code-review, flow-review |
+| t12 | 12 GB+ | 32k | 4000 tokens | unit-test, code, convention-review |
+| t8 | 8 GB+ | 16k | 2000 tokens | unit-test, code |
+
+WSL2: install a recent NVIDIA Windows driver (it provides CUDA and `nvidia-smi` inside WSL), keep the repo inside the
+WSL file system (not under `/mnt/c`: slow file access breaks node tooling; `setup` warns about it).
+
+## Roles, rule cards and lessons
+
+`adin run --kind add-test` is the unit-test role: it may only edit or create test files. `--kind fix` is the code role;
+`--kind feature-chunk --allow <glob>` is the code role for one planned chunk of a feature, and edits outside the
+`--allow` globs are refused. `--may-skip` marks one part of a split task whose files may need no change.
+
+**Rule cards** are the project's own rules, cut small. A project puts them in `<repo>/.adin/cards/` (`ADIN_CARDS_DIR`
+overrides the folder): `<id>.md` per card plus an `index.json` listing each card's `id`, `globs` (files it applies to),
+`roles`, `tiers` and `tokens`. A run is given the cards whose globs match the files it touches, for its role and tier,
+most specific first, within the tier's card budget; more cards join the step log as the model opens other files.
+No folder, no cards: adin ships none.
+
+**Lessons** are learned from fail-to-green pairs: after a run that turned a failing check green, a model call distils
+at most three per-repo lesson cards (kept under the data dir, shown to later runs on matching files by their help
+rate; a lesson that rarely helps retires itself). `adin notes add LESSON...` adds some by hand.
+
+## Review and lint
+
+`adin lint-conventions <files...> [--repo .] [--json]` runs the project's regex checks with no model. The rules come
+from `<repo>/.adin/conventions.json` (no file, no rules, no findings); the format is documented at the top of
+`adinverse_agent/lint_conventions.py`: `rules` with `id` (a rule card id), `pattern`, `claim`, `severity`, optional
+`paths`/`exclude` globs and `unless`; optional `extensions`, `skip_parts`, `skip_marks`, `comment_prefixes`.
+
+`adin review (--conventions|--code|--flow) --diff FILE|- [--ac FILE] [--qa-flow FILE] [--repo .] [--max 10]
+[--all-severities] [--json]` is read-only: one schema-constrained model call over the diff and the role's rule cards.
+Findings off the diff's added lines are dropped; at most `--max`, `important` only unless `--all-severities`.
+`--conventions` lists the lint findings first and passes them to the model as already found. `--flow` needs `--ac`,
+prints `"advisory": true`, and is off on t8/t12 (exit 4).
+
+## Ticket bench
+
+`adin bench --suite tickets [--repo DIR] [--tasks DIR] [--tier t16] [--set NAME] [--role code|unit-test] [--steps N]
+[--timeout 45m] [--timeout-for KEY=DURATION] [--only KEY] [--limit N] [--dry-run] [--validate] [--publish]` replays
+recorded, accepted fixes of your own tickets through **adin-harness**. The task files come from the project
+(`--tasks`, default `<repo>/.adin/bench`: `tasks/<key>.json`, optional `<set>.json` and `config.json`; the field list
+is at the top of `adinverse_agent/bench_tickets.py`). Each task starts at its merge base in a throwaway worktree
+(dependency dirs symlinked from `--repo`, never installed), gets a one-task plan written from the ticket, and runs
+through `adin-harness run --plan`: test-first, code executor, final check, review loop. `adin-harness` must be on PATH
+(or `ADIN_HARNESS_BIN`). The project's own `.adin/harness.json` (plus `config.json` `harness`) supplies the test and
+lint commands.
+
+- Code role: the reference tests are committed first and protected, so test-first is skipped. Green when the harness
+  is green, the tests are untouched and the check passes again.
+- Unit-test role: no reference tests; the harness writes them test-first. Green when its test fails at the merge base
+  and passes with the reference fix applied.
+- `--validate` (no model) marks a task `broken` when its check does not fail at the merge base or does not pass with
+  the reference fix; the bench skips broken tasks. `--publish` writes `<tasks>/results-<tier>.json`.
+- A llama-server crash during a task reruns it (twice at most); a green run that outlived a crash stands.
+- `adin bench-watch` shows a run's numbers (done/total, green, steps, tokens, ETA) and follows the newest run
+  (`--once`, `--json`, `--run ID`).
+
+## Fixture bench
 
 `adin bench [--repeat N] [--only NAME] [--json]` runs the agent loop (`agent.run`) on three fixture repos in
 `bench/agent/` (copied to a temp dir, git-inited, committed). A run passes when the agent ends green and an
