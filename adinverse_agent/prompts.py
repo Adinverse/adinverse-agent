@@ -14,7 +14,7 @@ ACTION_SCHEMA = {
     "required": ["note", "action", "args"],
 }
 
-PLAN_ACTIONS = ("list", "grep", "read", "symbols", "plan")
+PLAN_ACTIONS = ("list", "grep", "read", "symbols", "ask", "plan")
 PLAN_SCHEMA = {
     "type": "object",
     "properties": {
@@ -24,6 +24,33 @@ PLAN_SCHEMA = {
     },
     "required": ["note", "action", "args"],
 }
+
+# the last planning step: only `plan` is offered, so the stage ends with a plan instead of one more read
+PLAN_LAST_SCHEMA = {**PLAN_SCHEMA, "properties": {**PLAN_SCHEMA["properties"],
+                                                  "action": {"type": "string", "enum": ["plan"]}}}
+PLAN_LAST_NOTE = ("This is your last planning step: send plan now, from what you found. Mark what you could not "
+                  "settle in decisions.")
+
+_S, _I = {"type": "string"}, {"type": "integer"}
+_EDIT = {"type": "object", "properties": {"path": _S, "old_str": _S, "new_str": _S}, "required": ["path", "old_str", "new_str"]}
+# argument schemas of the actions, for servers that take them as declared tools (client.native_tools)
+TOOL_PARAMS = {
+    "list": ({"path": _S, "depth": _I}, []),
+    "grep": ({"pattern": _S, "path": _S, "glob": _S}, ["pattern"]),
+    "read": ({"path": _S, "start": _I, "end": _I, "paths": {"type": "array", "items": _S, "maxItems": 5}}, []),
+    "symbols": ({"query": _S}, ["query"]),
+    "edit": ({"path": _S, "old_str": _S, "new_str": _S, "edits": {"type": "array", "items": _EDIT}}, []),
+    "create": ({"path": _S, "content": _S}, ["path", "content"]),
+    "check": ({}, []),
+    "done": ({"summary": _S}, []),
+    "ask": ({"question": _S}, ["question"]),
+    "plan": ({"plan": _S, "files": {"type": "array", "items": _S}, "chunks": {"type": "array", "items": {"type": "object"}},
+              "decisions": {"type": "array", "items": {"type": "object", "properties": {
+                  "decision": _S, "basis": {"type": "string", "enum": ["rule", "convention", "pattern"]}, "from": _S},
+                  "required": ["decision", "basis", "from"]}}}, ["plan"]),
+}
+TOOL_HELP = {"read": "read one file (path, optional start/end) or up to 5 whole files (paths); always give path or paths",
+             "edit": "replace old_str with new_str in path, or several edits at once (edits)"}
 
 EXAMPLE_DIFF_CHARS = 1500
 
@@ -80,11 +107,27 @@ Actions:
 - grep {{"pattern": "<extended regex>", "path": ".", "glob": "*.py"}}: matching lines with line numbers.
 - read {{"path": "src/a.py", "start": 1, "end": 120}}: numbered lines (at most 400 per read); \
 read {{"paths": ["src/a.py", "src/b.py"]}} reads up to 5 whole files (up to 1200 lines each) in one step.
-{sym}- plan {{"plan": "<the plan>", "files": ["path", ...]}}: finish planning.
+{sym}- ask {{"question": "<one question>"}}: only when the repo has no pattern for it after you searched; \
+refused before your first grep or symbols.
+- plan {{"plan": "<the plan>", "files": ["path", ...], "decisions": [{{"decision": "...", "basis": "rule", "from": "card or path"}}]}}: \
+finish planning.
 
 The plan (at most 2000 characters) says: which files to create or change, the steps in order, the cases or \
 changes to make, and the pitfalls you found (exact names, imports, helpers to reuse). `files` lists up to 3 \
 files the second stage should have open from the start (paths as you read them).
+
+Look before you choose, in this order:
+- Where the task leaves something open (which component renders it, how the UI looks or behaves, which code path \
+a test's mocks or flags select), do not guess. Settle it from, in order of priority:
+  1. the rules: the rule cards below, and the repo's AGENTS.md or rules docs;
+  2. the project's conventions: how its modules, files, names, translation keys and tests are laid out;
+  3. a pattern: where this repo already does the same thing. grep a label, translation key, prop or flag name in \
+other files and modules, read the closest one, and plan to copy it. grep lists files newest commit first: \
+prefer the newest match, and never copy the UI of a file it marks legacy.
+  Where they disagree, the higher one wins: old code may break a newer rule.
+- Put each choice you made that way in `decisions`: what you chose, `basis` (rule | convention | pattern) and \
+`from` (for a rule, the id in its "[rule card: id]" line; else the file whose convention or pattern you follow). The user reads this list to check \
+choices nobody asked them about.
 
 Rules:
 - You have at most {steps} steps; send plan by then. Do not read the same lines twice.

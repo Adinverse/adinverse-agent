@@ -99,7 +99,7 @@ def cards_block(files: Sequence[str], role: str, tier_name: str = "", folder: Pa
     """The text block of the picked cards for a prompt; '' when none match."""
     t = tier_name or tier()
     picked = select(load_index(folder, repo), files, role, t, BUDGET.get(t, BUDGET["t16"]))
-    bodies = [b for b in (_body(c) for c in picked) if b]
+    bodies = [f"[rule card: {c.id}]\n{b}" for c, b in ((c, _body(c)) for c in picked) if b]
     if not bodies:
         return ""
     return "Project rules for these files (follow them):\n\n" + "\n\n".join(bodies)

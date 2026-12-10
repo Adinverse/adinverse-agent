@@ -100,6 +100,45 @@ class BuildCmdTest(unittest.TestCase):
             server.build_cmd(profile="nope")
 
 
+class PolystrataCmdTest(HomeTestCase):
+    def _install(self, args):
+        d = Path(self.tmp.name) / "poly"
+        d.mkdir()
+        model = d / "q4.gguf"
+        model.write_text("x")
+        cfg = d / "run.json"
+        cfg.write_text(json.dumps({"exe": "/x/strata-poly", "args": ["--model", str(model), *args], "port": 8080}))
+        env = {"ADIN_POLYSTRATA_DIR": str(d), "ADIN_POLYSTRATA_CONFIG": str(cfg)}
+        for k in ("ADIN_SERVER_ARGS", "ADIN_MODEL", "ADIN_CTX"):
+            os.environ.pop(k, None)
+        return d, env
+
+    def test_writes_config_with_our_flags(self):
+        d, env = self._install(["--max-context", "32768", "--kv", "int8", "--vram-pool"])
+        with mock.patch.dict(os.environ, env):
+            cmd = server.build_cmd(profile="polystrata", port=8092)
+        self.assertEqual(cmd[:2], [str(d / ".venv/bin/python"), str(d / "serve/server.py")])
+        self.assertEqual(cmd[-2:], ["--port", "8092"])
+        cfg = json.loads((Path(self.tmp.name) / "polystrata.json").read_text())
+        a = " ".join(cfg["args"])
+        self.assertIn("--max-context 49152", a)
+        self.assertIn("--kv q8_0 --vram-pool --vram-reserve-mib 384 --ple-direct", a)
+        self.assertNotIn("int8", a)
+        self.assertEqual(a.count("--vram-pool"), 1)
+        self.assertEqual(cfg["port"], 8092)
+
+    def test_missing_model_raises(self):
+        d, env = self._install([])
+        (d / "q4.gguf").unlink()
+        with mock.patch.dict(os.environ, env), self.assertRaisesRegex(client.ServerDown, "model not found"):
+            server.build_cmd(profile="polystrata")
+
+    def test_missing_config_raises(self):
+        with mock.patch.dict(os.environ, {"ADIN_POLYSTRATA_CONFIG": "/nonexistent.json"}), \
+                self.assertRaisesRegex(client.ServerDown, "run config"):
+            server.build_cmd(profile="polystrata")
+
+
 class WatchdogProcessTest(HomeTestCase):
     def test_watchdog_spawns_from_foreign_cwd(self):
         old = os.getcwd()

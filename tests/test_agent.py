@@ -213,6 +213,27 @@ class AgentTest(unittest.TestCase):
         agent.run(self.cfg(), ask=fake)
         self.assertIn("'edits' (a list of those)", fake.agent_calls()[1]["user"])
 
+    def test_edit_many_takes_the_top_level_path(self):
+        many = {"action": "edit", "args": {"path": "calc.py", "edits": [
+            {"old_str": "return a - b", "new_str": "return a + b"}]}, "note": "one file"}
+        res = agent.run(self.cfg(), ask=Fake([many, CHECK, DONE]))
+        self.assertEqual((res.outcome, self.calc()), ("green", FIXED))
+
+    def test_edit_many_finds_the_file_it_read(self):
+        many = {"action": "edit", "args": {"edits": [
+            {"old_str": "return a - b", "new_str": "return a + b"},
+            {"old_str": "X = 1", "new_str": "X = 2"}]}, "note": "no paths"}
+        read = {"action": "read", "args": {"paths": ["calc.py", "calc_test.py"]}, "note": "look"}
+        res = agent.run(self.cfg(), ask=Fake([read, many, CHECK, DONE]))
+        self.assertEqual((res.outcome, self.calc()), ("green", FIXED))
+        self.assertIn("X = 2", (self.repo / "calc_test.py").read_text())
+
+    def test_edit_many_without_path_names_the_edit(self):
+        many = {"action": "edit", "args": {"edits": [{"old_str": "NOWHERE", "new_str": "x"}]}, "note": "?"}
+        fake = Fake([many, GREEN_EDIT, CHECK, DONE])
+        agent.run(self.cfg(), ask=fake)
+        self.assertIn("edit 1 has no 'path'", fake.agent_calls()[1]["user"])
+
     def test_baseline_red_skips_the_baseline_run(self):
         rec = Recorder()
         fake = Fake([GREEN_EDIT, CHECK])

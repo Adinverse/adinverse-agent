@@ -5,6 +5,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from adinverse_agent import tools
@@ -746,6 +747,34 @@ class IsTestPathTest(unittest.TestCase):
         for f in ("a/__tests__/x.tsx", "a/x.test.ts", "a/x.spec.tsx", "lib/src/test/opts.tsx", "x_test.go",
                   "test_calc.py", "tests/a.py", "FooTest.java"):
             self.assertTrue(is_test_path(f), f)
+
+
+class GrepNewestFirstTest(RepoCase):
+    """grep lists files newest commit first and marks files that import a legacy UI kit (ADIN_LEGACY_IMPORTS), so
+    planning copies the current pattern, not old code that breaks the UI rules."""
+
+    def commit_at(self, rel, content, when):
+        self.write(rel, content)
+        git(self.repo, "add", "-A")
+        env = {**os.environ, "GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when}
+        subprocess.run(["git", "commit", "-qm", rel], cwd=self.repo, check=True, capture_output=True, env=env)
+
+    def test_newest_first_and_legacy_marked(self):
+        self.commit_at("old.tsx", "import Box from 'old-kit/box';\nconst k = 'keep_as_is';\n",
+                       "2024-01-01T00:00:00")
+        self.commit_at("mid.tsx", "const k = 'keep_as_is';\n", "2025-01-01T00:00:00")
+        self.commit_at("new.tsx", "import { X } from 'new-kit';\nconst k = 'keep_as_is';\n",
+                       "2026-06-01T00:00:00")
+        with mock.patch.dict(os.environ, {"ADIN_LEGACY_IMPORTS": "old-kit/,legacy/"}):
+            out = self.ws().grep("keep_as_is")
+        files = [ln.split(":", 1)[0] for ln in out.splitlines() if ":" in ln and not ln.startswith("(")]
+        self.assertEqual(files[:3], ["new.tsx", "mid.tsx", "old.tsx"])
+        self.assertIn("legacy UI (old-kit/, legacy/): old.tsx", out)
+        self.assertIn("newest commit first", out)
+
+    def test_single_file_has_no_footer(self):
+        self.write("b.py", "needle\n")
+        self.assertEqual(self.ws().grep("needle"), "b.py:1:needle")
 
 
 if __name__ == "__main__":

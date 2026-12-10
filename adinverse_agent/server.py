@@ -1,8 +1,9 @@
 """llama-server lifecycle (autostart, 10-min idle stop) and the GPU lock that serialises runs.
 
 CLI: python3 -m adinverse_agent.server [start|stop|status|--watchdog]
-Env: ADIN_URL, ADIN_PROFILE (qwen27b | mtp | gpt-oss), ADIN_LLAMA_SERVER, ADIN_MODEL, ADIN_SLOTS, ADIN_CTX, ADIN_SERVER_ARGS,
+Env: ADIN_URL, ADIN_PROFILE (qwen27b | mtp | gpt-oss | polystrata), ADIN_LLAMA_SERVER, ADIN_MODEL, ADIN_SLOTS, ADIN_CTX, ADIN_SERVER_ARGS,
 ADIN_AUTOSTART=0 (no autostart), ADIN_HOME. The LE_* and LOCAL_EXECUTOR_* names still work (see paths.env).
+ADIN_POLYSTRATA_DIR (PolyStrata's terminal/ folder), ADIN_POLYSTRATA_CONFIG (its run config to start from).
 """
 import contextlib
 import fcntl
@@ -22,6 +23,11 @@ from .client import ServerDown
 IDLE_S = 600
 TICK_S = 30
 OOM_MARKERS = ("out of memory", "failed to allocate")
+# PolyStrata (strata-poly) for Qwen4-35B-A3B with its embedded MTP head. q8_0 KV; the VRAM pool fills the card with
+# routed experts; --ple-direct reads the PLE n-gram table from the SSD instead of RAM (9 GiB RSS instead of 18 GiB,
+# same decode speed on a 5070 Ti).
+POLYSTRATA_FLAGS = ("--kv", "q8_0", "--vram-pool", "--vram-reserve-mib", "384", "--ple-direct")
+POLYSTRATA_START_S = 300  # a cold load reads ~20 GB of GGUF from disk
 
 
 class Busy(Exception):
@@ -32,12 +38,49 @@ def _port() -> int:
     return urlparse(client.URL).port or 8090
 
 
+def _polystrata_cmd(port: int, model: str = "", extra: str = "") -> list[str]:
+    """PolyStrata's own server (OpenAI API, json_schema, timings) started from its installer's run config. The config
+    is copied to <home>/polystrata.json with our context, flags, port and log."""
+    d = Path(paths.env("POLYSTRATA_DIR", str(Path.home() / "PolyStrata/terminal")))
+    base = Path(paths.env("POLYSTRATA_CONFIG", str(d / "strata-qwen4-ud-iq4_xs.json")))
+    try:
+        cfg = json.loads(base.read_text())
+    except (OSError, ValueError) as e:
+        raise ServerDown(f"PolyStrata run config not readable: {base} ({e}); set ADIN_POLYSTRATA_CONFIG")
+    args = [str(a) for a in cfg.get("args", [])]
+    if model or paths.env("MODEL"):
+        args[args.index("--model") + 1] = model or paths.env("MODEL")
+    if "--model" not in args or not Path(args[args.index("--model") + 1]).is_file():
+        raise ServerDown(f"PolyStrata model not found in {base} (set ADIN_MODEL)")
+    if "--max-context" in args:
+        args[args.index("--max-context") + 1] = str(paths.ctx_tokens())
+    else:
+        args += ["--max-context", str(paths.ctx_tokens())]
+    valued, bare = {"--kv", "--vram-reserve-mib"}, {"--vram-pool", "--ple-direct"}
+    kept, i = [], 0
+    while i < len(args):  # drop the config's own copies of our flags, then add ours once
+        if args[i] in valued:
+            i += 2
+            continue
+        if args[i] not in bare:
+            kept.append(args[i])
+        i += 1
+    args = kept + list(POLYSTRATA_FLAGS) + shlex.split(extra or paths.env("SERVER_ARGS"))
+    cfg.update(args=args, port=port, log=str(paths.home() / "polystrata-engine.log"))
+    out = paths.home() / "polystrata.json"
+    out.write_text(json.dumps(cfg, indent=1))
+    return [str(d / ".venv/bin/python"), str(d / "serve/server.py"), "--engine", "strata", "--config", str(out),
+            "--port", str(port)]
+
+
 def build_cmd(profile: str = "", model: str = "", llama: str = "", port: int = 8090, extra: str = "") -> list[str]:
     """llama-server argv. Default qwen27b: one 48k slot, q4 KV cache (fits 16 GB). mtp: the same model with its
     multi-token-prediction head, ~2x faster decode. gpt-oss kept as the alternative."""
     setup = paths.read_setup() if not (profile or paths.env("PROFILE")) else {}
     profile = profile or paths.env("PROFILE", "qwen27b")
     home = Path.home()
+    if profile == "polystrata":
+        return _polystrata_cmd(port, model, extra)
     if profile == "gpt-oss":
         dflt_model, flags = home / "models/gpt-oss-20b/gpt-oss-20b-MXFP4.gguf", ["-c", "32768", "-np", "4"]
     elif profile in ("qwen27b", "mtp"):
@@ -48,7 +91,7 @@ def build_cmd(profile: str = "", model: str = "", llama: str = "", port: int = 8
             flags += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "-ctkd", "q4_0", "-ctvd", "q4_0",
                       "-ub", "256"]
     else:
-        raise ServerDown(f"unknown profile {profile!r} (qwen27b | mtp | gpt-oss)")
+        raise ServerDown(f"unknown profile {profile!r} (qwen27b | mtp | gpt-oss | polystrata)")
     if setup.get("model"):  # `adin setup` result: the tier's model and flags (env still wins below)
         dflt_model = setup["model"]
         if isinstance(setup.get("server_flags"), list) and setup["server_flags"]:
@@ -298,7 +341,7 @@ def ensure_up(autostart: bool = True, timeout: int = 150) -> None:
         cmd = build_cmd(port=_port())
         if not os.access(cmd[0], os.X_OK):
             raise ServerDown(f"llama-server not found: {cmd[0]} (set ADIN_LLAMA_SERVER)")
-        if not Path(cmd[cmd.index("-m") + 1]).is_file():
+        if "-m" in cmd and not Path(cmd[cmd.index("-m") + 1]).is_file():
             raise ServerDown(f"model not found: {cmd[cmd.index('-m') + 1]} (set ADIN_MODEL)")
         log = paths.home() / "server.log"
         with open(log, "wb") as out:
@@ -307,6 +350,8 @@ def ensure_up(autostart: bool = True, timeout: int = 150) -> None:
         _pidfile("server.pid").write_text(str(proc.pid))
         touch()
         _spawn_watchdog()
+        if cmd[1].endswith("serve/server.py"):
+            timeout = max(timeout, POLYSTRATA_START_S)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if client.health():
@@ -324,7 +369,8 @@ def ensure_up(autostart: bool = True, timeout: int = 150) -> None:
 
 def _is_llama(pid: int) -> bool:
     try:
-        return b"llama-server" in Path(f"/proc/{pid}/cmdline").read_bytes()
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        return b"llama-server" in raw or b"serve/server.py" in raw
     except OSError:
         return False
 
@@ -344,7 +390,7 @@ def stop() -> bool:
         except OSError:
             pass
     pf.unlink(missing_ok=True)  # stale: process gone or not ours
-    return subprocess.run(["pkill", "-f", rf"llama-server.*--port {_port()}( |$)"], capture_output=True).returncode == 0
+    return subprocess.run(["pkill", "-f", rf"(llama-server|serve/server\.py).*--port {_port()}( |$)"], capture_output=True).returncode == 0
 
 
 def _alive(pid: int) -> bool:
