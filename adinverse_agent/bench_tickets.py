@@ -380,6 +380,8 @@ def default_harness(job: HarnessJob) -> dict:
     env = {**os.environ, "ADIN_HARNESS_ADIN": str(AGENT_BIN)}
     cmd = [harness_bin(), "run", job.goal, "--plan", str(job.plan), "--check", job.check,
            "--repo", str(job.wt), "--timeout", job.timeout, "--wait", "30m", "--json"]
+    if paths.env("BENCH_SPEC") != "0":  # the spec step per task (rules, conventions, patterns); =0 for an A/B
+        cmd.insert(-1, "--spec")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
                             stdin=subprocess.DEVNULL)
     try:

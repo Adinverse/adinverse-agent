@@ -20,7 +20,7 @@ from .client import BadOutput, RequestRejected, ServerDown, Usage
 from .context import THOUGHT_MARK, Context, Step, estimate_tokens, repo_map
 from .digest import RESOLVE, filter_noise, load_errors
 from .events import NullWriter
-from .prompts import (ACTION_SCHEMA, ACTIONS, PLAN_SCHEMA, baseline_block, goal_block, memory_block, plan_block, plan_system_prompt,
+from .prompts import (ACTION_SCHEMA, ACTIONS, PLAN_LAST_NOTE, PLAN_LAST_SCHEMA, PLAN_SCHEMA, baseline_block, goal_block, memory_block, plan_block, plan_system_prompt,
                       system_prompt)
 from .task import BROKEN_WEIGHT, describe_failures, failure_score, run_test
 from .tools import (CHANGED_OUTSIDE, Denied, EditRejected, RestoreIncomplete, Unavailable, Workspace, is_test_path,
@@ -146,6 +146,8 @@ class RunResult:
     role: str = ""
     tier: str = ""
     card_ids: List[str] = field(default_factory=list)  # every rule card the model saw during the run
+    decisions: List[dict] = field(default_factory=list)  # plan choices taken from a pattern, not asked: {decision, from}
+    questions: List[str] = field(default_factory=list)  # planning questions nobody answered
 
 
 @dataclass
@@ -159,9 +161,59 @@ class PlanResult:
     usage: Usage
     seconds: float
     note: str
+    decisions: List[dict] = field(default_factory=list)
+    questions: List[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------- fake model for the CLI subprocess tests
+
+PLAN_ASK_EARLY = ("refused: search the repo for how it already does this first. grep a label, translation key, "
+                  "prop or flag name in other modules and read the closest match; ask only if nothing like it exists")
+PLAN_ASK_NOTED = ("noted for the user, but no one answers during planning: settle it by the rules, then the "
+                  "conventions, then the closest pattern you found; list that choice in decisions, then send plan")
+
+
+BASES = ("rule", "convention", "pattern")  # what a plan decision rests on, strongest first
+
+
+RULE_SOURCE = re.compile(r"(^|/)(AGENTS|CLAUDE)\.md$|(^|/)rules?/|\.mdc?$", re.I)
+CODE_SOURCE = re.compile(r"\.(tsx?|jsx?|mjs|cjs|py|go|rs|css|scss)\b")
+
+
+def _card_named(src: str, card_ids) -> str:
+    """The rule card id a decision's `from` names ("i18n", "[rule card: i18n]", "Module structure card"), or ""."""
+    norm = re.sub(r"[^a-z0-9]+", "-", src.lower()).strip("-")
+    return next((c for c in sorted(card_ids, key=len, reverse=True) if c and (c == norm or f"-{c}-" in f"-{norm}-")), "")
+
+
+def _decisions(raw, card_ids=()) -> List[dict]:
+    """The plan action's decisions with a decision and where it came from, rules first, then conventions, then
+    patterns; an unknown basis counts as pattern. A rule must name a rule card or a rules file: a code file
+    claimed as a rule is a pattern, any other file a convention (a source file cited as a rule). Anything
+    else is dropped."""
+    out = []
+    for d in raw if isinstance(raw, list) else []:
+        if isinstance(d, dict) and str(d.get("decision", "")).strip() and str(d.get("from", "")).strip():
+            basis = str(d.get("basis", "")).strip().lower()
+            src = str(d["from"]).strip()[:200]
+            basis = basis if basis in BASES else "pattern"
+            card = "" if "/" in src or CODE_SOURCE.search(src) else _card_named(src, card_ids)  # a path is no card
+            if card:
+                src = card  # "Module structure card" -> module-structure
+            if basis == "rule" and not card and not RULE_SOURCE.search(src):
+                basis = "pattern" if CODE_SOURCE.search(src) else "convention"
+            out.append({"decision": str(d["decision"]).strip()[:300], "basis": basis, "from": src})
+    return sorted(out, key=lambda d: BASES.index(d["basis"]))[:12]
+
+
+def decision_text(d: dict) -> str:
+    return f"{d['decision']} ({d.get('basis', 'pattern')}: {d['from']})"
+
+
+def decisions_block(decisions: List[dict]) -> str:
+    return "Decisions taken without asking, from rules, conventions or patterns (report them):\n" + \
+        "\n".join(f"- {decision_text(d)}" for d in decisions)
+
 
 class ScriptedAsk:
     """Stands in for client.ask_action when ADIN_FAKE_SCRIPT names a JSON list of answers. An entry may carry
@@ -333,8 +385,8 @@ class _Run:
         self.cards_text, self.card_ids, self.card_refreshes = "", [], 0
         self.card_files = list(hints)
         self.card_dirs = {os.path.dirname(h) for h in hints}
-        self.read_paths: List[str] = []
         self.refresh_cards()
+        self.decisions, self.questions = [], []  # the planning stage's pattern choices and unanswered questions
         self.decompose, self.pctx = False, None  # plan_only(decompose=True); the planning steps' context
 
     # ---- rule cards ----------------------------------------------------------------------------------------
@@ -629,8 +681,8 @@ class _Run:
                 f"{action} refused (explore loop)"
         if action == "read" and "paths" in args and "path" not in args:
             return self._read_many(args.get("paths"))
-        if action == "edit" and "edits" in args and "path" not in args:
-            return self._edit_many(n, args.get("edits"))
+        if action == "edit" and "edits" in args and "old_str" not in args:
+            return self._edit_many(n, args.get("edits"), args.get("path"))
         missing = [k for k in REQUIRED.get(action, ()) if not isinstance(args.get(k), str)]
         if missing:
             return f"bad args: {action} needs {', '.join(repr(k) for k in missing)} (strings)", False, \
@@ -702,8 +754,29 @@ class _Run:
             return "question sent to the caller", True, f"ask: {self.question[:80]}"
         return f"unknown action {action!r}; use one of: {', '.join(ACTIONS)}", False, f"unknown action {action!r}"
 
-    def _edit_many(self, n: int, edits) -> Tuple[str, bool, str]:
-        """Each edit applies on its own, in order, as if sent alone; one that is rejected leaves the others."""
+    def _edit_path(self, old: str) -> Optional[str]:
+        """The one file read or edited in this run that holds `old` (an edit sent without its path), else None."""
+        seen = list(dict.fromkeys([*(k[0] for k in self.ctx.open_keys()), *self.ws.touched()]))
+        hits = []
+        for p in seen:
+            try:
+                if old in (self.repo / p).read_text(errors="replace"):
+                    hits.append(p)
+            except OSError:
+                continue
+        return hits[0] if len(hits) == 1 else None
+
+    def _edit_many(self, n: int, edits, path=None) -> Tuple[str, bool, str]:
+        """Each edit applies on its own, in order, as if sent alone; one that is rejected leaves the others. An edit
+        without a path takes the step's own path, else the one file read in this run that holds its old_str."""
+        if isinstance(edits, list):
+            for i, e in enumerate(edits, 1):
+                if isinstance(e, dict) and not isinstance(e.get("path"), str) and isinstance(e.get("old_str"), str):
+                    found = path if isinstance(path, str) else self._edit_path(e["old_str"])
+                    if not found:
+                        return (f"bad args: edit {i} has no 'path', and its old_str is not in exactly one file you "
+                                "read; give each edit its path"), False, "edit bad args (no path)"
+                    e["path"] = found
         if not isinstance(edits, list) or not edits or not all(
                 isinstance(e, dict) and all(isinstance(e.get(k), str) for k in ("path", "old_str", "new_str"))
                 for e in edits):
@@ -955,6 +1028,7 @@ class _Run:
                                    brief=cfg.brief,
                                    budget=self.fit(PLAN_MAX_TOKENS, system))
         pctx.tail = PLAN_TAIL
+        searched = False
         while self.plan_steps < cfg.plan_steps and self.now() < self.deadline:
             n = self.plan_steps + 1
             try:
@@ -965,17 +1039,19 @@ class _Run:
             self.deltas.n = n
             client.LAST_TIMINGS.clear()
             client.LAST_REASONING[0] = ""
+            last = n >= cfg.plan_steps
+            schema = PLAN_LAST_SCHEMA if last else PLAN_SCHEMA
             try:
-                prompt = pctx.render()
+                prompt = pctx.render() + ("\n\n" + PLAN_LAST_NOTE if last else "")
                 try:
-                    reply, usage = self.ask(system, prompt, PLAN_SCHEMA, max_tokens=PLAN_MAX_TOKENS,
+                    reply, usage = self.ask(system, prompt, schema, max_tokens=PLAN_MAX_TOKENS,
                                             on_delta=self.deltas, thinking=True)
                 except BadOutput as e:
                     # the reasoning used up the step's tokens before any JSON: the same step again, thinking off
                     # (same prompt, so the server's cache holds); a second failure costs the step as before
                     self.events.emit("plan_retry", n=n, reason=str(e)[:120])
                     thought = client.LAST_REASONING[0]
-                    reply, usage = self.ask(system, prompt, PLAN_SCHEMA, max_tokens=PLAN_MAX_TOKENS,
+                    reply, usage = self.ask(system, prompt, schema, max_tokens=PLAN_MAX_TOKENS,
                                             on_delta=self.deltas, thinking=False)
                     client.LAST_REASONING[0] = thought
                 if self.calibrate(usage.prompt_tokens, estimate_tokens(system + prompt)):
@@ -1007,12 +1083,28 @@ class _Run:
                                            False, "plan rejected (no chunks)")
                 else:
                     plan = text[:PLAN_CHARS]
+                    known = set(self.card_ids) | {c.id for c in cards.load_index(repo=self.repo)}
+                    self.decisions = _decisions(args.get("decisions"), known)
+                    if self.decisions:
+                        plan += "\n\n" + decisions_block(self.decisions)
+                        self.events.emit("decisions", n=n, decisions=self.decisions)
                     files = [f for f in args.get("files") or [] if isinstance(f, str)][:PLAN_PRELOAD]
                     self.events.emit("result", n=n, action="plan", ok=True, summary="plan ready", detail=plan)
                     return plan, files, args
+            elif action == "ask":
+                q = str(args.get("question", "")).strip()
+                if not searched:
+                    result, ok, compact = (PLAN_ASK_EARLY, False, "ask refused (no search yet)")
+                elif not q:
+                    result, ok, compact = "ask needs a 'question'", False, "ask bad args"
+                else:
+                    self.questions.append(q[:400])
+                    self.events.emit("plan_question", n=n, question=q[:400])
+                    result, ok, compact = PLAN_ASK_NOTED, True, f"asked: {q[:80]}"
             elif action in EXPLORE:
                 try:
                     result, ok, compact = self.dispatch(n, action, args)
+                    searched = searched or (ok and action in ("grep", "symbols"))
                 except Denied as e:
                     result, ok, compact = str(e), False, f"{action} denied"
                 except (TypeError, ValueError) as e:
@@ -1035,6 +1127,8 @@ class _Run:
         _DeadlineHit propagate."""
         cfg = self.cfg
         system = plan_system_prompt(cfg.check, (self.repo / ".codegraph").is_dir(), cfg.plan_steps)
+        if self.cards_text:  # the rules come first when planning settles an open point
+            system += "\n\n" + self.cards_text
         self.events.emit("stage", stage="plan", steps=cfg.plan_steps)
         plan, files, _ = self._plan_loop(system)
         if plan is None:
@@ -1214,7 +1308,7 @@ def run(cfg: RunConfig, ask=client.ask_action, now=time.monotonic, events=NullWr
                      diff=r.diff, test_edits=r.test_edits, keep_green=r.keep_green, brief_tokens=r.ctx.brief_tokens,
                      brief_cut=r.ctx.brief_cut, unrestored=r.unrestored, kept=cfg.keep,
                      unrestored_why=r.unrestored_why, plan_steps=r.plan_steps, role=r.role, tier=r.tier,
-                     card_ids=list(r.card_ids))
+                     card_ids=list(r.card_ids), decisions=list(r.decisions), questions=list(r.questions))
 
 
 PLAN_EXIT = {"planned": 0, "no_plan": 1, "server_down": 2}
@@ -1233,6 +1327,8 @@ def plan_only(cfg: RunConfig, decompose: bool = False, max_chunks: int = 12, ask
                 hints=cfg.hints, kind="plan", caller=_caller(), run_id=r.run_id, label=cfg.label, pid=os.getpid(),
                 steps=cfg.plan_steps)
     system = plan_system_prompt(cfg.check, (r.repo / ".codegraph").is_dir(), cfg.plan_steps, decompose, max_chunks)
+    if r.cards_text:
+        system += "\n\n" + r.cards_text
     plan, files, args, outcome, note = None, [], {}, "no_plan", ""
     try:
         plan, files, args = r._plan_loop(system)
@@ -1255,4 +1351,5 @@ def plan_only(cfg: RunConfig, decompose: bool = False, max_chunks: int = 12, ask
                 local_tokens=sum(r.usage[:2]), lessons=0, example_saved=False, unrestored=[],
                 plan_steps=r.plan_steps)
     return PlanResult(outcome=outcome, exit_code=exit_code, plan=plan, files=files, chunks=chunks,
-                      plan_steps=r.plan_steps, usage=r.usage, seconds=seconds, note=note)
+                      plan_steps=r.plan_steps, usage=r.usage, seconds=seconds, note=note,
+                      decisions=list(r.decisions), questions=list(r.questions))

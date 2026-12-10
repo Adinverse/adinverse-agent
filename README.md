@@ -23,6 +23,8 @@ Exit codes: 0 green, 1 red (files restored), 2 server down/no GPU room, 3 the mo
 - `adin visualize` shows a run live (press `c` or Ctrl-L to clear the screen, `--clear` to start each run on a clean screen); `adin stats` shows green rate and retries; `adin server status|start`; `adin stop` stops the model server now (`--force` interrupts a running run, restoring its files).
 - The server starts on demand and stops after 10 idle minutes (`ADIN_AUTOSTART=0` disables autostart).
 - Data lives in `~/.local/share/adinverse-agent/` (override `ADIN_HOME`); per-repo notes in `<repo>/.adin/`.
+- `ADIN_PROFILE=polystrata` runs PolyStrata's own server instead of llama-server (`ADIN_POLYSTRATA_DIR`, its `terminal/` folder; `ADIN_POLYSTRATA_CONFIG`, the run config to start from). It has no grammar decoder, so actions go as native tool calls with `tool_choice: required` (`ADIN_NATIVE_TOOLS=0` falls back to a JSON reply read leniently). `ADIN_DUMP_PROMPTS=<dir>` writes each request's prompt, for probes.
+- Planning looks up the rules, then the repo's conventions, then the newest matching code before it asks, and reports the choices it made alone (`decisions`, with their basis and source). `grep` lists hit files newest commit first; files that import a legacy UI kit (`ADIN_LEGACY_IMPORTS`, comma-separated import prefixes) are marked so planning does not copy them.
 - Renamed from local-executor: the old `LE_*` / `LOCAL_EXECUTOR_*` env vars, `~/.local/share/local-executor/` (moved once, when nothing holds it) and `<repo>/.local-executor/` (read while `.adin/` is absent) still work.
 
 ## Setup and tiers

@@ -44,7 +44,8 @@ def save_run(run_id: str, cfg: RunConfig, res: RunResult) -> Path:
             "files": [list(f) for f in res.files],
             "check_summary": res.check_summary, "model_summary": res.model_summary, "question": res.question,
             "test_edits": res.test_edits, "unrestored": res.unrestored, "log": res.log,
-            "role": res.role, "tier": res.tier, "cards": res.card_ids}
+            "role": res.role, "tier": res.tier, "cards": res.card_ids, "decisions": res.decisions,
+            "questions": res.questions}
     (d / "run.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
     (d / "diff").write_text(res.diff or "", encoding="utf-8")
     (d / "log.txt").write_text("\n".join(res.log) + "\n", encoding="utf-8")
@@ -62,7 +63,8 @@ def save_plan(run_id: str, cfg: RunConfig, res) -> Path:
 def render_plan_json(run_id: str, res, indent=None) -> str:
     return json.dumps({"run_id": run_id, "outcome": res.outcome, "exit_code": res.exit_code, "plan": res.plan,
                        "files": res.files, "chunks": res.chunks, "steps": res.plan_steps,
-                       "local_tokens": res.usage[0] + res.usage[1], "seconds": res.seconds, "note": res.note},
+                       "local_tokens": res.usage[0] + res.usage[1], "seconds": res.seconds, "note": res.note,
+                       "decisions": res.decisions, "questions": res.questions},
                       ensure_ascii=False, indent=indent)
 
 
@@ -77,6 +79,8 @@ def render_plan_text(run_id: str, res) -> str:
         lines += ["", "files: " + ", ".join(res.files)]
     for i, c in enumerate(res.chunks, 1):
         lines.append(f"chunk {i}: {c.get('goal', '')}  [check: {c.get('check', '')}]")
+    for q in res.questions:
+        lines.append(f"? unanswered: {_one(q, 300)}")
     return "\n".join(lines)
 
 
@@ -139,6 +143,10 @@ def render_text(run_id: str, res: RunResult) -> str:
     head.append(f"model: {_one(res.model_summary) or '-'}")
     if res.outcome == "ask" and res.question:
         head.append(f"question: {_one(res.question, 400)}")
+    for d in res.decisions[:6]:
+        head.append(f"decided: {_one(d['decision'], 200)} ({d.get('basis', 'pattern')}: {_one(d['from'], 120)})")
+    for q in res.questions[:3]:
+        head.append(f"? unanswered: {_one(q, 300)}")
     tried = []
     if res.outcome in ("red", "server_down"):
         tried = [f"  {_one(ln, 160)}" for ln in res.log if ln.strip()][-10:]

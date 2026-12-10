@@ -2,6 +2,7 @@
 import os
 import subprocess
 import sys
+from pathlib import Path
 import unittest
 from unittest import mock
 
@@ -219,6 +220,96 @@ class PlanOnlyTest(unittest.TestCase):
         end = [d for t, d in rec.events if t == "run_end"]
         self.assertEqual(start[0]["kind"], "plan")
         self.assertEqual(end[0]["outcome"], "planned")
+
+
+ASK = {"action": "ask", "note": "unsure", "args": {"question": "Which dialog shows the new field?"}}
+PLAN_DECIDED = {"action": "plan", "note": "ready", "args": {
+    "plan": "Change total in calc.py to add.", "files": ["calc.py"],
+    "decisions": [{"decision": "Use + like sum.py", "basis": "pattern", "from": "sum.py"},
+                  {"decision": "no source"}, "junk",
+                  {"decision": "Label via t()", "basis": "rule", "from": "i18n"}]}}
+DECIDED = [{"decision": "Label via t()", "basis": "rule", "from": "i18n"},
+           {"decision": "Use + like sum.py", "basis": "pattern", "from": "sum.py"}]
+
+I18N_CARD = agent.cards.Card("i18n", ("**",), ("code",), ("t16",), 10, Path("/nonexistent/i18n.md"))
+
+
+class PatternFirstTest(unittest.TestCase):
+    """Planning looks for how the repo already does a thing before it asks, and reports what it chose alone."""
+    setUp, make_repo, cfg = ta.AgentTest.setUp, ta.AgentTest.make_repo, ta.AgentTest.cfg
+
+    def test_rules_say_pattern_first(self):
+        fake = PlanFake([PLAN])
+        agent.plan_only(self.cfg(), ask=fake)
+        system = fake.calls[0]["system"]
+        self.assertIn("already does the same thing", system)
+        self.assertIn("newest commit first", system)
+        self.assertIn("decisions", system)
+        self.assertIn("ask {", system)
+
+    def test_rules_order_and_cards_reach_planning(self):
+        fake = PlanFake([PLAN])
+        with mock.patch.object(agent.cards, "cards_block", lambda *a, **k: "# Rule card: i18n\nUse t()."):
+            agent.plan_only(self.cfg(), ask=fake)
+        system = fake.calls[0]["system"]
+        self.assertIn("Use t().", system)
+        self.assertLess(system.index("1. the rules"), system.index("2. the project's conventions"))
+        self.assertLess(system.index("2. the project's conventions"), system.index("3. a pattern"))
+
+    def test_last_plan_step_only_offers_plan(self):
+        fake = PlanFake([GREP, READ, PLAN])
+        res = agent.plan_only(self.cfg(plan_steps=3), ask=fake)
+        self.assertEqual(res.outcome, "planned")
+        enums = [c["schema"]["properties"]["action"]["enum"] for c in fake.calls]
+        self.assertEqual(enums[-1], ["plan"])
+        self.assertIn("plan", enums[0])
+        self.assertGreater(len(enums[0]), 1)
+        self.assertIn("last planning step", fake.calls[-1]["user"])
+
+    def test_rule_basis_needs_a_rule_source(self):
+        got = agent._decisions([
+            {"decision": "a", "basis": "rule", "from": "src/x.tsx"},
+            {"decision": "b", "basis": "rule", "from": "locales/en/x.json"},
+            {"decision": "c", "basis": "rule", "from": "i18n"},
+            {"decision": "d", "basis": "rule", "from": "AGENTS.md"},
+            {"decision": "e", "basis": "rule", "from": "Module structure card"},
+            {"decision": "f", "basis": "pattern", "from": "web/src/i18n/request.ts"},
+        ], card_ids=["i18n", "module-structure"])
+        self.assertEqual([(d["decision"], d["basis"], d["from"]) for d in got],
+                         [("c", "rule", "i18n"), ("d", "rule", "AGENTS.md"), ("e", "rule", "module-structure"),
+                          ("b", "convention", "locales/en/x.json"), ("a", "pattern", "src/x.tsx"),
+                          ("f", "pattern", "web/src/i18n/request.ts")])
+
+    def test_ask_before_any_search_is_refused(self):
+        fake = PlanFake([ASK, GREP, PLAN])
+        res = agent.plan_only(self.cfg(), ask=fake)
+        self.assertEqual(res.outcome, "planned")
+        self.assertIn("search the repo for how it already", fake.calls[1]["user"])
+        self.assertEqual(res.questions, [])
+
+    def test_ask_after_search_is_kept_and_planning_goes_on(self):
+        fake = PlanFake([GREP, ASK, PLAN])
+        res = agent.plan_only(self.cfg(), ask=fake)
+        self.assertEqual(res.outcome, "planned")
+        self.assertEqual(res.questions, ["Which dialog shows the new field?"])
+        self.assertIn("closest pattern", fake.calls[2]["user"])
+
+    def test_decisions_are_kept_and_go_into_the_plan(self):
+        rec = Recorder()
+        with mock.patch.object(agent.cards, "load_index", lambda *a, **k: [I18N_CARD]):
+            res = agent.plan_only(self.cfg(), ask=PlanFake([GREP, PLAN_DECIDED]), events=rec)
+        self.assertEqual(res.decisions, DECIDED)  # rules first, then conventions, then patterns
+        self.assertIn("Decisions taken without asking", res.plan)
+        self.assertIn("Use + like sum.py (pattern: sum.py)", res.plan)
+        ev = [d for t, d in rec.events if t == "decisions"]
+        self.assertEqual(ev[0]["decisions"], res.decisions)
+
+    def test_run_reports_plan_decisions(self):
+        with mock.patch.object(agent.cards, "load_index", lambda *a, **k: [I18N_CARD]):
+            res = agent.run(self.cfg(plan=True), ask=PlanFake([GREP, PLAN_DECIDED, GREEN_EDIT, CHECK, DONE]))
+        self.assertEqual(res.outcome, "green")
+        self.assertEqual(res.decisions, DECIDED)
+        self.assertIn("decided: Use + like sum.py (pattern: sum.py)", report.render_text("test-run", res))
 
 
 class PlanFileCliTest(unittest.TestCase):

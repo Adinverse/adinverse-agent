@@ -24,6 +24,10 @@ DENY = ["*.pem", "*.key", "id_rsa*", "id_ed25519*", "credentials*"]
 GENERATED_DIRS = {"node_modules", "vendor", "build", "dist", ".next", "target", "__pycache__"}  # never written
 DENY_FILES = tuple(f"{d}/deny" for d in paths.REPO_DIRS)  # both stay protected: .adin/ must not shadow the old file
 LINE_CAP = 400
+GREP_DATED_FILES = 40  # grep dates this many hit files by their newest commit
+# imports that mark old UI code, from ADIN_LEGACY_IMPORTS (comma-separated); none by default
+LEGACY_IMPORTS = ""
+GREP_HEAD_BYTES = 4096  # bytes of a hit file read to spot a legacy UI import
 SYMBOLS_CAP = 6000
 SYMBOLS_TIMEOUT = 30
 LIST_CAP = 200
@@ -398,8 +402,61 @@ class Workspace:
             hits.append(ln if len(ln) <= LINE_CAP else ln[:LINE_CAP] + "…")
         if not hits:
             return f"no matches for {pattern!r}"
+        hits, footer = self._newest_first(hits)
         more = len(hits) - cap
-        return "\n".join(hits[:cap] + ([f"… {more} more (narrow the pattern, path or glob)"] if more > 0 else []))
+        return "\n".join(hits[:cap] + ([f"… {more} more (narrow the pattern, path or glob)"] if more > 0 else [])
+                         + footer)
+
+    def _newest_first(self, hits: List[str]) -> Tuple[List[str], List[str]]:
+        """Hits grouped by file, newest commit first (uncommitted files first of all), and a footer naming files
+        that import legacy UI code (ADIN_LEGACY_IMPORTS, default LEGACY_IMPORTS): planning copies the current
+        pattern, not old code that breaks the UI rules. One file: unchanged, no footer."""
+        order: List[str] = []
+        for ln in hits:
+            f = ln.split(":", 1)[0]
+            if f not in order:
+                order.append(f)
+        if len(order) < 2:
+            return hits, []
+        when = self._commit_times(order[:GREP_DATED_FILES])
+        rank = {f: (-when.get(f, float("inf")), i) for i, f in enumerate(order)}
+        hits = sorted(hits, key=lambda ln: rank[ln.split(":", 1)[0]])
+        markers = [m for m in (paths.env("LEGACY_IMPORTS") or LEGACY_IMPORTS).split(",") if m.strip()]
+        legacy = [f for f in sorted(order, key=rank.get) if self._imports_any(f, markers)]
+        foot = "(files newest commit first"
+        if legacy:
+            foot += (f"; legacy UI ({', '.join(markers)}): {', '.join(legacy[:8])}"
+                     f"{' …' if len(legacy) > 8 else ''}: follow the rules, do not copy their UI")
+        return hits, [foot + ")"]
+
+    def _commit_times(self, files: List[str]) -> dict:
+        """file -> unix time of its newest commit; uncommitted or unknown files are left out (count as newest)."""
+        try:
+            res = subprocess.run(["git", "-c", "core.quotepath=off", "log", "-n", "3000", "--format=%x00%ct",
+                                  "--name-only", "--", *files], cwd=self.root, capture_output=True, text=True,
+                                 errors="replace", timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return {}
+        out, t = {}, 0.0
+        want = set(files)
+        for ln in res.stdout.splitlines():
+            if ln.startswith("\x00"):
+                t = float(ln[1:] or 0)
+            elif ln in want and ln not in out:
+                out[ln] = t
+        dirty = subprocess.run(["git", "-c", "core.quotepath=off", "status", "--porcelain", "--", *files],
+                               cwd=self.root, capture_output=True, text=True, errors="replace")
+        for ln in dirty.stdout.splitlines():
+            out.pop(ln[3:].strip(), None)
+        return out
+
+    def _imports_any(self, rel: str, markers: List[str]) -> bool:
+        try:
+            with open(self.root / rel, "rb") as fh:
+                head = fh.read(GREP_HEAD_BYTES).decode("utf-8", errors="replace")
+        except OSError:
+            return False
+        return any(f"'{m.strip()}" in head or f'"{m.strip()}' in head for m in markers)
 
     def read(self, path: str, start: int = 1, end: Optional[int] = None, cap: int = 400) -> str:
         p = self.resolve(path)
